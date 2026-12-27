@@ -1,0 +1,334 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/umpty/lockcost/internal/facts"
+	"github.com/umpty/lockcost/internal/judge"
+	"github.com/umpty/lockcost/internal/lab"
+	"github.com/umpty/lockcost/internal/report"
+	"github.com/umpty/lockcost/internal/source"
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+const (
+	passwordVariable = "LOCKCOST_PASSWORD"
+	defaultSchema    = "lockcost_scratch"
+	largestInput     = 64 << 20
+	usualLimit       = time.Second
+)
+
+var (
+	errNoServer  = errors.New("name the server of production: --server mysql:8.4.13, or --facts with the answers of production")
+	errTooLarge  = errors.New("larger than 64 MB: a schema is made without rows, with --no-data")
+	errVersions  = errors.New("the versions differ, and with them the answers")
+	errTwice     = errors.New("only one of the inputs can be -")
+	errColor     = errors.New("--color takes auto, always or never")
+	errLimit     = errors.New("--limit cannot be negative")
+	errNoMigrate = errors.New("there is no statement in it")
+	errGalera    = errors.New("production is a Galera cluster, where each change of a table holds up the whole cluster. That is not judged")
+)
+
+type settings struct {
+	server  string
+	schema  string
+	facts   string
+	color   string
+	limit   time.Duration
+	json    bool
+	quiet   bool
+	another bool
+}
+
+func checkCommand() *cobra.Command {
+	var chosen settings
+
+	command := &cobra.Command{
+		Use:   "check [flags] [migration.sql | -]",
+		Short: "Runs a migration on a scratch server and tells what it locks",
+		Long: `Runs a migration on a scratch server and tells what each statement locks, and for how long.
+
+The scratch server is a container that lockcost starts and removes, or an empty server of yours:
+--server mysql://user@host:port with the password in LOCKCOST_PASSWORD. Nothing is sent to production.`,
+		Args: usage(cobra.MaximumNArgs(1)),
+		RunE: func(command *cobra.Command, arguments []string) error {
+			migration := "-"
+			if len(arguments) == 1 {
+				migration = arguments[0]
+			}
+
+			return check(command.Context(), chosen, migration)
+		},
+	}
+
+	flags := command.Flags()
+	flags.StringVar(&chosen.server, "server", "", "image or address of the scratch server, such as mysql:8.4.13 or mariadb:11.8.10")
+	flags.StringVar(&chosen.schema, "schema", "", "file with the tables before the migration, from mysqldump --no-data --skip-lock-tables")
+	flags.StringVar(&chosen.facts, "facts", "", "file with what production answered to lockcost questions")
+	flags.DurationVar(&chosen.limit, "limit", usualLimit, "how long a table may be locked before it is a finding")
+	flags.BoolVar(&chosen.another, "other-version", false, "go on when the scratch server has another version than production")
+	flags.BoolVar(&chosen.json, "json", false, "write one JSON document")
+	flags.BoolVar(&chosen.quiet, "quiet", false, "write no progress")
+	flags.StringVar(&chosen.color, "color", "auto", "auto, always or never")
+
+	return command
+}
+
+func questionsCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "questions",
+		Short: "Prints the SQL that asks production for its version, sizes and settings",
+		Long: `Prints the SQL that asks production for its version, its settings, and the size and state of its tables.
+
+You run it yourself. It reads in a read only session, takes no lock on a table and does not wait for one for longer than 2 seconds.
+It needs a user with SELECT and PROCESS.`,
+		Example: "  lockcost questions | mysql --batch --raw --skip-column-names shop > facts.json",
+		Args:    usage(cobra.NoArgs),
+		RunE: func(*cobra.Command, []string) error {
+			_, err := os.Stdout.WriteString(facts.Questions)
+
+			return err //nolint:wrapcheck // a closed pipe is told apart by the caller
+		},
+	}
+}
+
+func (s settings) valid(migration string) error {
+	inputs := 0
+
+	for _, input := range []string{migration, s.schema, s.facts} {
+		if input == "-" {
+			inputs++
+		}
+	}
+
+	switch {
+	case inputs > 1:
+		return usageError{errTwice}
+	case s.color != "auto" && s.color != "always" && s.color != "never":
+		return usageError{errColor}
+	case s.limit < 0:
+		return usageError{errLimit}
+	case s.server == "" && s.facts == "":
+		return usageError{errNoServer}
+	}
+
+	return nil
+}
+
+func check(ctx context.Context, chosen settings, migration string) (err error) {
+	if err := chosen.valid(migration); err != nil {
+		return err
+	}
+
+	known, err := chosen.production()
+	if err != nil {
+		return err
+	}
+
+	text, err := read(migration)
+	if err != nil {
+		return err
+	}
+
+	schema := ""
+	if chosen.schema != "" {
+		if schema, err = read(chosen.schema); err != nil {
+			return err
+		}
+	}
+
+	options, err := chosen.options(known)
+	if err != nil {
+		return err
+	}
+
+	server, err := lab.Open(ctx, options)
+	if err != nil {
+		if errors.Is(err, lab.ErrServer) || errors.Is(err, lab.ErrPassword) {
+			return usageError{err}
+		}
+
+		return err //nolint:wrapcheck // the lab says what it did
+	}
+
+	defer func() { err = errors.Join(err, server.Close(ctx)) }()
+
+	found, err := chosen.judge(ctx, server, known, text, schema)
+	if err != nil {
+		return err
+	}
+
+	return chosen.write(found)
+}
+
+func (s settings) production() (*facts.Facts, error) {
+	if s.facts == "" {
+		return nil, nil //nolint:nilnil // no facts is a case of its own
+	}
+
+	text, err := read(s.facts)
+	if err != nil {
+		return nil, err
+	}
+
+	known, err := facts.Read(strings.NewReader(text))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", s.facts, err)
+	}
+
+	if known.Galera() {
+		return nil, errGalera
+	}
+
+	return known, nil
+}
+
+func (s settings) options(known *facts.Facts) (lab.Options, error) {
+	options := lab.Options{Server: s.server, Password: os.Getenv(passwordVariable), Progress: s.progress}
+
+	if known == nil {
+		return options, nil
+	}
+
+	options.Settings = known.ServerSettings()
+
+	if options.Server == "" {
+		image, err := known.Image()
+		if err != nil {
+			return options, err //nolint:wrapcheck // it says what to do
+		}
+
+		options.Server = image
+	}
+
+	return options, nil
+}
+
+func (s settings) progress(text string) {
+	if !s.quiet {
+		fmt.Fprintln(os.Stderr, "lockcost: "+report.Visible(text))
+	}
+}
+
+func (s settings) judge(ctx context.Context, server *lab.Server, known *facts.Facts, text, schema string) (report.Report, error) {
+	found := report.Report{Server: server.Name, Version: server.Version, Limit: s.limit}
+	name := defaultSchema
+
+	var hidden map[sqltext.Name]lab.Hidden
+
+	if known != nil {
+		if !same(known.Version, server.Version) && !s.another {
+			return found, fmt.Errorf("%w: production has %s, the scratch server %s. Leave --server out, or add --other-version",
+				errVersions, known.Version, server.Version)
+		}
+
+		found.Production, found.Oldest = known.Version, known.Oldest
+		name, hidden = known.Schema, known.Hidden()
+	}
+
+	statements, unread, err := source.Read(text, server.Dialect)
+	if err != nil {
+		return found, err //nolint:wrapcheck // it says which line
+	}
+
+	if len(statements) == 0 && len(unread) == 0 {
+		return found, errNoMigrate
+	}
+
+	found.Unread = unread
+
+	laboratory, err := lab.Prepare(ctx, server, name, hidden)
+	if err != nil {
+		return found, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if err := laboratory.Load(ctx, schema); err != nil {
+		return found, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	judge := judge.New(laboratory, known)
+
+	for i, statement := range statements {
+		s.progress(fmt.Sprintf("%d of %d  %s", i+1, len(statements), lab.Short(statement.OneLine())))
+
+		answer, err := judge.Statement(ctx, statement)
+		if err != nil {
+			return found, err //nolint:wrapcheck // it says which line
+		}
+
+		found.Answers = append(found.Answers, answer)
+	}
+
+	return found, nil
+}
+
+// same compares the numbers of two versions and who made them.
+func same(production, scratch string) bool {
+	return lab.DialectOf(production) == lab.DialectOf(scratch)
+}
+
+func (s settings) write(found report.Report) error {
+	var err error
+	if s.json {
+		err = found.JSON(os.Stdout)
+	} else {
+		err = found.Text(os.Stdout, s.colored())
+	}
+
+	if err != nil {
+		return err //nolint:wrapcheck // a closed pipe is told apart by the caller
+	}
+
+	switch {
+	case found.Findings() > 0:
+		return result(exitFindings)
+	case found.Open() > 0:
+		return result(exitUnfinished)
+	default:
+		return nil
+	}
+}
+
+func (s settings) colored() bool {
+	if s.color != "auto" {
+		return s.color == "always"
+	}
+
+	about, err := os.Stdout.Stat()
+
+	return err == nil && about.Mode()&os.ModeCharDevice != 0 && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+}
+
+func read(name string) (string, error) {
+	file := os.Stdin
+
+	if name != "-" {
+		opened, err := os.Open(name) //nolint:gosec // the user names the file
+		if err != nil {
+			return "", err //nolint:wrapcheck // it names the file
+		}
+
+		defer opened.Close() //nolint:errcheck // it was only read
+
+		file = opened
+	}
+
+	content, err := io.ReadAll(io.LimitReader(file, largestInput+1))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", name, err)
+	}
+
+	if len(content) > largestInput {
+		return "", fmt.Errorf("%s: %w", name, errTooLarge)
+	}
+
+	return string(content), nil
+}

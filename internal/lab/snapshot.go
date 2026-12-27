@@ -1,0 +1,351 @@
+package lab
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+const (
+	countsVersions = 80029
+	eight          = 80000
+	fewestVersions = 2
+	// SystemColumns is how many columns InnoDB adds to each table.
+	SystemColumns = 3
+)
+
+type table struct {
+	name     sqltext.Name
+	create   string
+	triggers [][2]string
+	hidden   Hidden
+}
+
+// Snapshot is a set of tables without rows, to put back after a statement changed them.
+type Snapshot struct {
+	tables []table
+	others []sqltext.Name
+}
+
+// WithDocumentID returns the same tables with the column that a full text index leaves behind.
+func (s *Snapshot) WithDocumentID() *Snapshot {
+	changed := &Snapshot{others: s.others, tables: slices.Clone(s.tables)}
+	for i := range changed.tables {
+		changed.tables[i].hidden.DocumentID = true
+	}
+
+	return changed
+}
+
+// Names lists every table that was there when the snapshot was taken.
+func (s *Snapshot) Names() []sqltext.Name {
+	names := slices.Clone(s.others)
+	for _, kept := range s.tables {
+		names = append(names, kept.name)
+	}
+
+	return names
+}
+
+// Snapshot keeps the definition of these tables. Tables that are not there are skipped.
+func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, error) {
+	all, err := l.Tables(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshot := &Snapshot{}
+
+	for _, name := range all {
+		if !slices.Contains(names, name) {
+			snapshot.others = append(snapshot.others, name)
+
+			continue
+		}
+
+		kept, err := l.keep(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		snapshot.tables = append(snapshot.tables, kept)
+	}
+
+	return snapshot, nil
+}
+
+func (l *Lab) keep(ctx context.Context, name sqltext.Name) (table, error) {
+	kept := table{name: name}
+
+	var ignored string
+	if err := l.admin.QueryRowContext(ctx, "SHOW CREATE TABLE "+name.String()).Scan(&ignored, &kept.create); err != nil {
+		return kept, fmt.Errorf("read the definition of %s: %w", name, err)
+	}
+
+	triggers, err := l.strings(ctx, `SELECT trigger_name FROM information_schema.triggers
+		WHERE event_object_schema = ? AND event_object_table = ? ORDER BY action_timing, event_manipulation, action_order`, name.Schema, name.Table)
+	if err != nil {
+		return kept, err
+	}
+
+	for _, trigger := range triggers {
+		created, err := l.trigger(ctx, sqltext.Name{Schema: name.Schema, Table: trigger})
+		if err != nil {
+			return kept, err
+		}
+
+		kept.triggers = append(kept.triggers, created)
+	}
+
+	kept.hidden, err = l.state(ctx, name)
+
+	return kept, err
+}
+
+// trigger returns the mode and the text that a trigger was created with.
+func (l *Lab) trigger(ctx context.Context, name sqltext.Name) ([2]string, error) {
+	rows, err := l.admin.QueryContext(ctx, "SHOW CREATE TRIGGER "+name.String())
+	if err != nil {
+		return [2]string{}, fmt.Errorf("read the trigger %s: %w", name, err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	columns, err := rows.Columns()
+	if err != nil {
+		return [2]string{}, fmt.Errorf("read the trigger %s: %w", name, err)
+	}
+
+	values := make([]sql.NullString, len(columns))
+	into := make([]any, len(columns))
+
+	for i := range values {
+		into[i] = &values[i]
+	}
+
+	for rows.Next() {
+		if err := rows.Scan(into...); err != nil {
+			return [2]string{}, fmt.Errorf("read the trigger %s: %w", name, err)
+		}
+	}
+
+	return [2]string{values[1].String, values[2].String}, rows.Err() //nolint:wrapcheck // the caller names the table
+}
+
+// state reads what is hidden in a table of the scratch server itself.
+func (l *Lab) state(ctx context.Context, name sqltext.Name) (Hidden, error) {
+	var hidden Hidden
+
+	err := l.pool.QueryRowContext(ctx, "SELECT COALESCE(row_format, '') FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+		name.Schema, name.Table).Scan(&hidden.RowFormat)
+	if err != nil {
+		return hidden, fmt.Errorf("read the state of %s: %w", name, err)
+	}
+
+	inside, err := l.inside(ctx)
+	if err != nil {
+		return hidden, err
+	}
+
+	var columns int
+
+	pattern := name.FileName()
+
+	for _, found := range inside {
+		if pattern.MatchString(found.name) {
+			hidden.Versions = max(hidden.Versions, found.versions)
+			columns = max(columns, found.columns)
+		}
+	}
+
+	if err := l.pool.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ? AND extra NOT LIKE '%VIRTUAL GENERATED%'`, name.Schema, name.Table).Scan(&hidden.Stored); err != nil {
+		return hidden, fmt.Errorf("read the state of %s: %w", name, err)
+	}
+
+	hidden.DocumentID = columns > hidden.Stored+SystemColumns
+
+	return hidden, nil
+}
+
+type inside struct {
+	name     string
+	id       int64
+	columns  int
+	versions int
+}
+
+// inside lists the tables as InnoDB knows them.
+func (l *Lab) inside(ctx context.Context) ([]inside, error) {
+	view, versions := "innodb_sys_tables", "0"
+	if !l.Dialect.MariaDB && l.Dialect.Version >= eight {
+		view = "innodb_tables"
+	}
+
+	if !l.Dialect.MariaDB && l.Dialect.Version >= countsVersions {
+		versions = "total_row_versions"
+	}
+
+	rows, err := l.pool.QueryContext(ctx, "SELECT name, table_id, n_cols, "+versions+" FROM information_schema."+view)
+	if err != nil {
+		return nil, fmt.Errorf("read the tables of InnoDB: %w", err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	var all []inside
+
+	for rows.Next() {
+		var found inside
+		if err := rows.Scan(&found.name, &found.id, &found.columns, &found.versions); err != nil {
+			return nil, fmt.Errorf("read the tables of InnoDB: %w", err)
+		}
+
+		all = append(all, found)
+	}
+
+	return all, rows.Err() //nolint:wrapcheck // the caller names the table
+}
+
+// Restore puts the tables of a snapshot back and removes what came since. The tables have no rows
+// but those that fill gives them, before their triggers are there to see it.
+func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context.Context) error) error {
+	now, err := l.Tables(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, name := range now {
+		if slices.Contains(snapshot.others, name) {
+			continue
+		}
+
+		if err := each(ctx, l.admin, "DROP TABLE "+name.String()); err != nil {
+			return err
+		}
+	}
+
+	for _, kept := range snapshot.tables {
+		if err := l.rebuild(ctx, kept); err != nil {
+			return err
+		}
+	}
+
+	if fill != nil {
+		if err := fill(ctx); err != nil {
+			return err
+		}
+	}
+
+	for _, kept := range snapshot.tables {
+		if err := l.arm(ctx, kept); err != nil {
+			return err
+		}
+	}
+
+	return each(ctx, l.admin, "USE "+sqltext.Quote(l.Schema))
+}
+
+// arm gives a table its triggers.
+func (l *Lab) arm(ctx context.Context, kept table) error {
+	for _, trigger := range kept.triggers {
+		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema),
+			"SET SESSION sql_mode = '"+trigger[0]+"'", trigger[1], "SET SESSION sql_mode = ''"); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (l *Lab) rebuild(ctx context.Context, kept table) error {
+	if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create); err != nil {
+		return err
+	}
+
+	return l.hide(ctx, kept.name, kept.hidden)
+}
+
+// Why a table could not be made like the one in production.
+var (
+	ErrHidden = errors.New("the state that this table has in production could not be repeated")
+	ErrDrift  = errors.New("the schema is not that of production")
+)
+
+// Hide gives a table that was just loaded the state that it has in production.
+func (l *Lab) Hide(ctx context.Context, name sqltext.Name) error {
+	hidden, known := l.hidden[name]
+	if !known {
+		return nil
+	}
+
+	delete(l.hidden, name)
+
+	err := l.hide(ctx, name, hidden)
+	if err != nil && !errors.Is(err, ErrDrift) {
+		return fmt.Errorf("%w: %w", ErrHidden, err)
+	}
+
+	return err
+}
+
+func (l *Lab) hide(ctx context.Context, name sqltext.Name, hidden Hidden) error {
+	state, err := l.state(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	if hidden.Stored > 0 && hidden.Stored != state.Stored {
+		return fmt.Errorf("%w: it has %d columns there and %d in the schema", ErrDrift, hidden.Stored, state.Stored)
+	}
+
+	if hidden.RowFormat != "" && !strings.EqualFold(hidden.RowFormat, state.RowFormat) {
+		if err := each(ctx, l.admin, "ALTER TABLE "+name.String()+" ROW_FORMAT="+hidden.RowFormat); err != nil {
+			return err
+		}
+	}
+
+	if hidden.DocumentID && !state.DocumentID {
+		if err := l.leaveDocumentID(ctx, name); err != nil {
+			return err
+		}
+	}
+
+	return l.age(ctx, name, hidden.Versions-state.Versions)
+}
+
+// leaveDocumentID adds and drops a full text index, which leaves a hidden column behind.
+func (l *Lab) leaveDocumentID(ctx context.Context, name sqltext.Name) error {
+	return each(ctx, l.admin,
+		"ALTER TABLE "+name.String()+" ADD COLUMN lockcost_text VARCHAR(8), ADD FULLTEXT INDEX lockcost_text (lockcost_text)",
+		"ALTER TABLE "+name.String()+" DROP INDEX lockcost_text, DROP COLUMN lockcost_text")
+}
+
+// age puts a table through as many instant changes as it had in production.
+func (l *Lab) age(ctx context.Context, name sqltext.Name, versions int) error {
+	if versions <= 0 {
+		return nil
+	}
+
+	column := func(i int) string { return fmt.Sprintf("COLUMN lockcost_%d", i%fewestVersions) }
+
+	steps := []string{"ADD " + column(0) + " TINYINT"}
+	for i := 1; i < versions-1; i++ {
+		steps = append(steps, "ADD "+column(i)+" TINYINT, DROP "+column(i-1))
+	}
+
+	steps = append(steps, "DROP "+column(max(versions, fewestVersions)))
+
+	for _, step := range steps {
+		if err := each(ctx, l.admin, "ALTER TABLE "+name.String()+" "+step+", ALGORITHM=INSTANT"); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

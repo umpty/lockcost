@@ -1,0 +1,357 @@
+// Package lab runs a migration on a scratch server and watches what other sessions notice of it.
+package lab
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+// What a scratch server can be refused for.
+var (
+	ErrServer   = errors.New("the server is written as an image such as mysql:8.4.13, or as mysql://user@host:port")
+	ErrPassword = errors.New("a password in an option can be read by others on this machine: put it in LOCKCOST_PASSWORD")
+	ErrDocker   = errors.New("docker is needed to start a scratch server, or name one that runs with --server mysql://user@host:port")
+	ErrNotEmpty = errors.New("this server holds other databases, and a scratch server has to be empty")
+	ErrOld      = errors.New("this version is not supported: MySQL from 5.7 and MariaDB from 10.5 are")
+	ErrWatch    = errors.New("the locks cannot be watched: start MariaDB with --performance-schema=ON")
+	ErrStart    = errors.New("the scratch server did not start")
+)
+
+const (
+	label        = "org.umpty.lockcost"
+	lifetime     = "7200"
+	startLimit   = 5 * time.Minute
+	retryEvery   = 250 * time.Millisecond
+	stopLimit    = 30 * time.Second
+	passwordSize = 24
+	logLines     = "5"
+	helperSchema = "lockcost"
+
+	oldestMySQL   = 50700
+	oldestMariaDB = 100500
+)
+
+// Options say which server to use and how it has to be set up.
+type Options struct {
+	// Server is an image name or a mysql:// address.
+	Server   string
+	Password string
+	// Settings are started with a server that lockcost starts itself, in the spelling of the server.
+	Settings map[string]string
+	// Progress gets a line for what takes long.
+	Progress func(string)
+}
+
+// Server is a scratch server that is in use.
+type Server struct {
+	pool      *sql.DB
+	container string
+	created   []string
+	// Name is the image or the address without the user.
+	Name string
+	// Version is what the server says about itself.
+	Version string
+	Dialect sqltext.Dialect
+	// Own says that lockcost started the server and may change its settings.
+	Own bool
+}
+
+// Open connects to a scratch server, and starts it first when it is an image.
+func Open(ctx context.Context, options Options) (*Server, error) {
+	address, isAddress, err := parse(options.Server)
+	if err != nil {
+		return nil, err
+	}
+
+	server := &Server{Name: options.Server}
+	if isAddress {
+		server.Name = address.Host
+		if options.Password != "" {
+			address.User = url.UserPassword(address.User.Username(), options.Password)
+		}
+	} else if address, err = server.start(ctx, options); err != nil {
+		return nil, errors.Join(err, server.stop(ctx))
+	}
+
+	if err := server.connect(ctx, address); err != nil {
+		return nil, errors.Join(err, server.stop(ctx))
+	}
+
+	if err := server.accept(ctx); err != nil {
+		return nil, errors.Join(err, server.stop(ctx))
+	}
+
+	return server, nil
+}
+
+func parse(server string) (address *url.URL, isAddress bool, err error) {
+	if regexp.MustCompile(`^[a-z0-9][a-zA-Z0-9._/:@-]*:[a-zA-Z0-9._-]+$`).MatchString(server) && !strings.Contains(server, "://") {
+		return nil, false, nil
+	}
+
+	address, err = url.Parse(server)
+	if err != nil || address.Scheme != "mysql" && address.Scheme != "mysqls" || address.Hostname() == "" || address.User.Username() == "" {
+		return nil, false, ErrServer
+	}
+
+	if _, has := address.User.Password(); has {
+		return nil, false, ErrPassword
+	}
+
+	if address.Port() == "" {
+		address.Host += ":3306"
+	}
+
+	return address, true, nil
+}
+
+// start runs a container that ends by itself, also when nobody is left to stop it.
+func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, ErrDocker
+	}
+
+	options.Progress("starting " + options.Server + " in Docker")
+
+	password := rand.Text()[:passwordSize]
+	arguments := []string{
+		"run", "--detach", "--rm", "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"--env", "MYSQL_ROOT_PASSWORD", "--env", "MARIADB_ROOT_PASSWORD", "--env", "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
+		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
+		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",
+	}
+
+	for _, name := range slices.Sorted(keys(options.Settings)) {
+		arguments = append(arguments, "--loose-"+strings.ReplaceAll(name, "_", "-")+"="+options.Settings[name])
+	}
+
+	run := exec.CommandContext(ctx, "docker", arguments...)
+	run.Env = append(os.Environ(), "MYSQL_ROOT_PASSWORD="+password, "MARIADB_ROOT_PASSWORD="+password, "MYSQL_ROOT_HOST=%")
+
+	container, err := output(run)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStart, err)
+	}
+
+	s.container, s.Own = container, true
+
+	port, err := output(exec.CommandContext(ctx, "docker", "port", container, "3306/tcp"))
+	if err != nil {
+		return nil, s.died(ctx)
+	}
+
+	first, _, _ := strings.Cut(port, "\n")
+
+	return &url.URL{Scheme: "mysql", User: url.UserPassword("root", password), Host: first}, nil
+}
+
+func keys(settings map[string]string) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		for name := range settings {
+			if !yield(name) {
+				return
+			}
+		}
+	}
+}
+
+func output(command *exec.Cmd) (string, error) {
+	var problem strings.Builder
+
+	command.Stderr = &problem
+
+	out, err := command.Output()
+	if err != nil {
+		lines := strings.Split(strings.TrimSpace(problem.String()), "\n")
+
+		return "", fmt.Errorf("%w: %s", err, lines[max(0, len(lines)-2)])
+	}
+
+	return strings.TrimSpace(string(out)), nil
+}
+
+// died tells why a container is gone.
+func (s *Server) died(ctx context.Context) error {
+	logs, _ := exec.CommandContext(ctx, "docker", "logs", "--tail", logLines, s.container).CombinedOutput() //nolint:errcheck // the container may be gone with its log
+
+	return fmt.Errorf("%w: %s", ErrStart, strings.TrimSpace(string(logs)))
+}
+
+func (s *Server) connect(ctx context.Context, address *url.URL) error {
+	config := mysql.NewConfig()
+	config.Net, config.Addr = "tcp", address.Host
+	config.User = address.User.Username()
+	config.Passwd, _ = address.User.Password()
+	config.InterpolateParams = true
+	config.Logger = log.New(io.Discard, "", 0)
+
+	if address.Scheme == "mysqls" {
+		config.TLSConfig = "true"
+	}
+
+	connector, err := mysql.NewConnector(config)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+
+	s.pool = sql.OpenDB(connector)
+
+	started := time.Now()
+
+	for {
+		err := s.pool.PingContext(ctx)
+		if err == nil {
+			return nil
+		}
+
+		if ctx.Err() != nil || !s.Own {
+			return fmt.Errorf("connect to %s: %w", s.Name, err)
+		}
+
+		if _, gone := output(exec.CommandContext(ctx, "docker", "inspect", s.container)); gone != nil || time.Since(started) > startLimit {
+			return s.died(ctx)
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(retryEvery):
+		}
+	}
+}
+
+// accept reads what the server is and refuses one that is in use or that cannot tell what is asked.
+func (s *Server) accept(ctx context.Context) error {
+	if err := s.pool.QueryRowContext(ctx, "SELECT VERSION()").Scan(&s.Version); err != nil {
+		return fmt.Errorf("read the version: %w", err)
+	}
+
+	s.Dialect = DialectOf(s.Version)
+	if s.Dialect.MariaDB && s.Dialect.Version < oldestMariaDB || s.Dialect.Version < oldestMySQL {
+		return fmt.Errorf("%s: %w", s.Version, ErrOld)
+	}
+
+	others, err := s.strings(ctx, `SELECT schema_name FROM information_schema.schemata
+		WHERE schema_name NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY schema_name`)
+	if err != nil {
+		return err
+	}
+
+	if len(others) > 0 {
+		return fmt.Errorf("%w: %s", ErrNotEmpty, strings.Join(others, ", "))
+	}
+
+	var watched bool
+	if err := s.pool.QueryRowContext(ctx, "SELECT @@performance_schema").Scan(&watched); err != nil || !watched {
+		return ErrWatch
+	}
+
+	if _, err := s.pool.ExecContext(ctx,
+		"UPDATE performance_schema.setup_instruments SET enabled = 'YES' WHERE name = 'wait/lock/metadata/sql/mdl'"); err != nil {
+		return fmt.Errorf("watch the locks: %w", err)
+	}
+
+	return s.create(ctx, helperSchema)
+}
+
+// DialectOf reads the version that a server reports.
+func DialectOf(version string) sqltext.Dialect {
+	dialect := sqltext.Dialect{MariaDB: strings.Contains(strings.ToLower(version), "mariadb")}
+	version = strings.TrimPrefix(version, "5.5.5-")
+
+	for _, part := range regexp.MustCompile(`\d+`).FindAllString(version, len("x.y.z")-2) {
+		number, _ := strconv.Atoi(part) //nolint:errcheck // the pattern takes digits only
+		dialect.Version = dialect.Version*100 + number
+	}
+
+	return dialect
+}
+
+// create makes a database and remembers to remove it. It fails when it exists.
+func (s *Server) create(ctx context.Context, schema string) error {
+	if _, err := s.pool.ExecContext(ctx, "CREATE DATABASE "+sqltext.Quote(schema)); err != nil {
+		return fmt.Errorf("create the database %s: %w", schema, err)
+	}
+
+	s.created = append(s.created, schema)
+
+	return nil
+}
+
+func (s *Server) strings(ctx context.Context, query string, arguments ...any) ([]string, error) {
+	rows, err := s.pool.QueryContext(ctx, query, arguments...)
+	if err != nil {
+		return nil, fmt.Errorf("ask the scratch server: %w", err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	var found []string
+
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, fmt.Errorf("ask the scratch server: %w", err)
+		}
+
+		found = append(found, value)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ask the scratch server: %w", err)
+	}
+
+	return found, nil
+}
+
+// Close removes everything that was made: the container, or the databases on a server of somebody else.
+func (s *Server) Close(ctx context.Context) error {
+	return s.stop(ctx)
+}
+
+func (s *Server) stop(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopLimit)
+	defer cancel()
+
+	if s.container != "" {
+		if s.pool != nil {
+			_ = s.pool.Close() //nolint:errcheck // the server goes away in the next line
+		}
+
+		if _, err := output(exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", s.container)); err != nil {
+			return fmt.Errorf("remove the container %s: %w", s.container, err)
+		}
+
+		return nil
+	}
+
+	if s.pool == nil {
+		return nil
+	}
+
+	var problems []error
+
+	for _, schema := range s.created {
+		if _, err := s.pool.ExecContext(ctx, "DROP DATABASE IF EXISTS "+sqltext.Quote(schema)); err != nil {
+			problems = append(problems, fmt.Errorf("remove the database %s: %w", schema, err))
+		}
+	}
+
+	return errors.Join(append(problems, s.pool.Close())...)
+}
