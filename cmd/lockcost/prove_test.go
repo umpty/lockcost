@@ -432,6 +432,11 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	truth := p.watch(t, statement, tables, free)
 	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
 	least := 500 * time.Millisecond
+	if answer.Algo == "INSTANT" {
+		// The server took that word on a twin with the same history, so nothing was copied. It only has to be a moment.
+		least = time.Second
+	}
+
 	if len(answer.Stopped) > 0 {
 		least = 20 * time.Millisecond
 	}
