@@ -146,7 +146,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 
 // waiting lists the tables that writers and that readers wait for, by what the server says and by what was seen.
 func waiting(said *word, last *lab.Run, target string) (writes, reads []string) {
-	writes, reads = stopped(last, lab.Writing, said.least()), stopped(last, lab.Reading, said.least())
+	writes, reads = stopped(last, lab.Writing, said.least(lab.Writing)), stopped(last, lab.Reading, said.least(lab.Reading))
 
 	if said.clauses.Lock == shared || said.clauses.Lock == exclusive {
 		writes = add(writes, target)

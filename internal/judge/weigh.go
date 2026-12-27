@@ -264,13 +264,13 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 		}
 
 		// Another program on the same machine can stop everything for a moment. A lock does it each time.
-		if len(stopped(&once.run, lab.Writing, said.least())) > 0 && !said.locks() {
+		if len(stopped(&once.run, lab.Writing, said.least(lab.Writing))) > 0 && !said.locks() {
 			again, err := j.once(ctx, about, size, rows)
 			if err != nil {
 				return seen, err
 			}
 
-			if len(stopped(&again.run, lab.Writing, said.least())) < len(stopped(&once.run, lab.Writing, said.least())) || again.run.Took < once.run.Took {
+			if len(stopped(&again.run, lab.Writing, said.least(lab.Writing))) < len(stopped(&once.run, lab.Writing, said.least(lab.Writing))) || again.run.Took < once.run.Took {
 				once = again
 			}
 		}
@@ -311,10 +311,10 @@ func (w *word) locks() bool {
 	return w.known && w.clauses.Lock != none && w.clauses.Algorithm != instant
 }
 
-// least is how long others have to stand still before it counts. A change without a lock still needs the table for
-// itself at its end, for as long as a slow disk takes to write a few pages, and that does not grow with the table.
-func (w *word) least() time.Duration {
-	if w.known && w.clauses.Lock == none {
+// least is how long others have to stand still before it counts against what the server says. Every change needs the
+// table for itself at its end, for as long as a slow disk takes to write a few pages, and that does not grow with the table.
+func (w *word) least(use lab.Use) time.Duration {
+	if w.known && (w.clauses.Lock == none || w.clauses.Lock == shared && use == lab.Reading) {
 		return brief
 	}
 

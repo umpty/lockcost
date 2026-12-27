@@ -464,8 +464,45 @@ func (s Statement) CreatesDatabase() (string, bool) {
 	return created[0].Table, true
 }
 
-// Builds reports whether a statement that changes no table still belongs to a schema.
+// Builds reports whether a statement that changes no table still belongs to a schema. Accounts and what is of the
+// server as a whole do not.
 func (s Statement) Builds() bool {
-	return s.tokens[0].is("CREATE", "ALTER", "DROP") || s.tokens[0].is("SET") &&
-		!slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("GLOBAL", "@@GLOBAL", "SQL_LOG_BIN", "PASSWORD") })
+	if s.tokens[0].is("SET") {
+		return !slices.ContainsFunc(s.tokens, func(t token) bool {
+			return t.is("GLOBAL", "@@GLOBAL", "PERSIST", "@@PERSIST", "PERSIST_ONLY", "@@PERSIST_ONLY", "SQL_LOG_BIN", "PASSWORD", "ROLE", "RESOURCE")
+		})
+	}
+
+	if !s.tokens[0].is("CREATE", "ALTER", "DROP") {
+		return false
+	}
+
+	object := slices.IndexFunc(s.tokens, func(t token) bool {
+		return t.is("DATABASE", "SCHEMA", "TABLE", "INDEX", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "SEQUENCE", "PACKAGE", "TYPE",
+			"USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "RESOURCE", "INSTANCE", "SONAME")
+	})
+
+	return object > 0 && s.tokens[object].is("DATABASE", "SCHEMA", "TABLE", "INDEX", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT",
+		"SEQUENCE", "PACKAGE", "TYPE") && !slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("SONAME") })
+}
+
+// System reports whether the statement names a database that belongs to the server itself, such as that of the accounts.
+func (s Statement) System() bool {
+	for i, t := range s.tokens {
+		if t.kind != word && t.kind != name || !system(t.value) {
+			continue
+		}
+
+		if i+1 < len(s.tokens) && s.tokens[i+1].is(".") || i > 0 && s.tokens[i-1].is("USE", "DATABASE", "SCHEMA", "EXISTS") {
+			return true
+		}
+	}
+
+	return false
+}
+
+func system(schema string) bool {
+	return slices.ContainsFunc([]string{"mysql", "sys", "information_schema", "performance_schema"}, func(own string) bool {
+		return strings.EqualFold(own, schema)
+	})
 }

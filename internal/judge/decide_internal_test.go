@@ -62,6 +62,8 @@ func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
 		"said to be online and is not":   {addIndex, knows(inplace, none), took(200*ms, 800*ms, 0, 790*ms), WritesWait, []string{orders}},
 		"shared":                         {addColumn, knows(byCopy, shared), took(200*ms, 800*ms, 0, 790*ms), WritesWait, []string{orders}},
 		"shared and too short to see":    {addColumn, knows(byCopy, shared), took(1*ms, 80*ms, 0, 0), WritesWait, []string{orders}},
+		"shared with a pause at the end": {addColumn, knows(byCopy, shared), took(50*ms, 200*ms, 120*ms, 190*ms), WritesWait, []string{orders}},
+		"shared and reads stand still":   {addColumn, knows(byCopy, shared), took(200*ms, 800*ms, 790*ms, 790*ms), AllWait, []string{orders}},
 		"exclusive":                      {addColumn, knows(byCopy, exclusive), took(200*ms, 800*ms, 0, 0), AllWait, []string{orders}},
 		"shared in name only":            {"ALTER TABLE orders DROP INDEX x", knows(inplace, shared), took(5*ms, 6*ms, 0, 0), Moment, nil},
 		"no word and seen to lock":       {"TRUNCATE orders", word{}, took(200*ms, 800*ms, 790*ms, 790*ms), AllWait, []string{orders}},

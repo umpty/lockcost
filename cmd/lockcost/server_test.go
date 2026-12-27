@@ -255,6 +255,41 @@ func TestRefusesAServerThatCannotTell(t *testing.T) {
 	nothingLeft(t)
 }
 
+// Accounts and the tables of the server itself are out of reach for a migration and for a schema.
+func TestNeverTouchesTheServerItself(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, mysqlImage, "--loose-performance-schema=ON")
+	directory := t.TempDir()
+	migration := save(t, directory, "migration.sql", "DROP TABLE t;\n")
+
+	made.do(t, "CREATE USER victim IDENTIFIED BY 'one'", "CREATE TABLE mysql.mine (a INT)", "DROP DATABASE shop")
+
+	accounts := func() string {
+		return docker(t, "exec", setting, "MYSQL_PWD=lab", made.name, made.client, "-uroot", "--batch", "-e",
+			"SELECT user, authentication_string FROM mysql.user; SHOW TABLES IN mysql; SELECT @@GLOBAL.max_connections")
+	}
+	untouched := accounts()
+
+	for _, harm := range []string{
+		"DELETE FROM mysql.user WHERE user = 'victim'", "DROP TABLE mysql.mine", "USE mysql;\nDROP TABLE mine", "TRUNCATE `mysql`.mine",
+		"DROP USER victim", "ALTER USER victim IDENTIFIED BY 'two'", "SET PERSIST max_connections = 7", "SET GLOBAL max_connections = 7",
+	} {
+		file := save(t, directory, "harm.sql", harm+";\n")
+
+		if _, _, exit := program(t, []string{password}, checks, serverOption, "mysql://root@"+made.address, file); exit == 0 {
+			t.Errorf("%s: exit 0", harm)
+		}
+
+		program(t, []string{password}, checks, serverOption, "mysql://root@"+made.address, schemaOption, file, migration)
+
+		if now := accounts(); now != untouched {
+			t.Fatalf("%s changed the server:\n%s\n%s", harm, untouched, now)
+		}
+	}
+}
+
 func TestUsesAServerThatRunsAndLeavesItAsItWas(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)

@@ -12,8 +12,11 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
-// ErrSchema says that the schema could not be loaded.
-var ErrSchema = errors.New("the schema does not load")
+// What is wrong with a schema.
+var (
+	ErrSchema = errors.New("the schema does not load")
+	ErrSystem = errors.New("it names a database of the server itself: dump only your own databases")
+)
 
 // Hidden is what a table carries in production and its CREATE TABLE does not show.
 type Hidden struct {
@@ -140,6 +143,10 @@ func (l *Lab) Load(ctx context.Context, dump string) error {
 }
 
 func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
+	if statement.System() {
+		return ErrSystem
+	}
+
 	change := statement.Read()
 
 	if schema, creates := statement.CreatesDatabase(); creates {
