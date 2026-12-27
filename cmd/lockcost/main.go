@@ -40,6 +40,11 @@ func run() int {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 
+	// A terminal that closes ends the run too, unless it was started to outlive it.
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(signals, syscall.SIGHUP)
+	}
+
 	go func() {
 		stop(signalError{<-signals})
 	}()

@@ -9,12 +9,12 @@ import (
 )
 
 const (
-	one      = "SELECT 1"
-	two      = "SELECT 2"
-	altersA  = "alter table a"
-	unknown  = "unknown"
-	filtered = "write filtered"
-	guarded  = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
+	one     = "SELECT 1"
+	two     = "SELECT 2"
+	altersA = "alter table a"
+	unknown = "unknown"
+	writes  = "write"
+	guarded = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
 )
 
 func mysql() sqltext.Dialect { return sqltext.Dialect{Version: 80413} }
@@ -113,61 +113,72 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a ADD b INT":                                      altersA,
-		"alter table `my db`.`a``b` add b int":                         "alter table my db.a`b",
-		"ALTER ONLINE IGNORE TABLE IF EXISTS a WAIT 5 ADD b INT":       altersA,
-		"ALTER TABLE a RENAME TO b, ADD c INT":                         "alter table a > b",
-		"ALTER TABLE a ADD c INT, RENAME x.b":                          "alter table a > x.b",
-		"ALTER TABLE a RENAME COLUMN b TO c":                           altersA,
-		"ALTER TABLE a ADD CONSTRAINT c CHECK (b in (1, RENAME))":      altersA,
-		"ALTER DATABASE a CHARACTER SET utf8mb4":                       unknown,
-		"ALTER TABLE":                                                  unknown,
-		"CREATE UNIQUE INDEX i USING BTREE ON a (b)":                   "create index a",
-		"CREATE INDEX IF NOT EXISTS i ON x.a (b)":                      "create index x.a",
-		"CREATE TABLE IF NOT EXISTS a (b INT)":                         "create table a",
-		"CREATE TABLE a AS SELECT 1":                                   "create table a copies",
-		"CREATE OR REPLACE TABLE a (b INT)":                            unknown,
-		"CREATE TEMPORARY TABLE a (b INT)":                             unknown,
-		"CREATE DEFINER=`a`@`b` TRIGGER t BEFORE INSERT ON a FOR EACH": "create trigger a",
-		"CREATE OR REPLACE ALGORITHM=MERGE VIEW v AS SELECT 1":         "create view v",
-		"CREATE PROCEDURE p() SELECT 1":                                unknown,
-		"CREATE":                                                       unknown,
-		"DROP INDEX i ON a":                                            "drop index a",
-		"DROP TABLE IF EXISTS a, x.b CASCADE":                          "drop table a x.b",
-		"DROP VIEW v, w":                                               "drop view v w",
-		"DROP TRIGGER IF EXISTS t":                                     "drop trigger t",
-		"DROP DATABASE a":                                              unknown,
-		"RENAME TABLE a TO b, c WAIT 1 TO d, e NOWAIT TO f":            "rename table a > b c > d e > f",
-		"RENAME TABLE a":                                               unknown,
-		"RENAME TABLE a TO":                                            unknown,
-		"RENAME TABLE":                                                 unknown,
-		"RENAME USER a TO b":                                           unknown,
-		"TRUNCATE a":                                                   "truncate a",
-		"TRUNCATE TABLE a":                                             "truncate a",
-		"OPTIMIZE LOCAL TABLE a, b":                                    "optimize a b",
-		"INSERT INTO a (b) VALUES (1)":                                 "insert a",
-		"INSERT INTO a SELECT * FROM b":                                filtered,
-		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1":         filtered,
-		"REPLACE INTO a VALUES (1)":                                    filtered,
-		"UPDATE a SET b=1":                                             "write",
-		"DELETE FROM a WHERE b=1":                                      filtered,
-		"WITH c AS (SELECT 1) DELETE FROM a":                           filtered,
-		"WITH c AS (SELECT 1) SELECT * FROM c":                         "read",
-		"SET NAMES utf8mb4":                                            "session",
-		"SET FOREIGN_KEY_CHECKS=0":                                     "session",
-		"SET GLOBAL a=1":                                               unknown,
-		"SET @@GLOBAL.a=1":                                             unknown,
-		"SET a=(SELECT 1)":                                             unknown,
-		"SET old_alter_table=1":                                        unknown,
-		"USE shop":                                                     "use shop",
-		"BEGIN":                                                        "transaction",
-		one:                                                            "read",
-		"SELECT 1 FOR UPDATE":                                          unknown,
-		"SELECT 1 INTO OUTFILE 'a'":                                    unknown,
-		"LOCK TABLES a WRITE":                                          unknown,
-		"CALL p()":                                                     unknown,
-		"GRANT ALL ON a TO b":                                          unknown,
-		"/*!40000 ALTER TABLE `a` DISABLE KEYS */":                     altersA,
+		"ALTER TABLE a ADD b INT":                                           altersA,
+		"alter table `my db`.`a``b` add b int":                              "alter table my db.a`b",
+		"ALTER ONLINE IGNORE TABLE IF EXISTS a WAIT 5 ADD b INT":            altersA,
+		"ALTER TABLE a RENAME TO b, ADD c INT":                              "alter table a > b",
+		"ALTER TABLE a ADD c INT, RENAME x.b":                               "alter table a > x.b",
+		"ALTER TABLE a RENAME COLUMN b TO c":                                altersA,
+		"ALTER TABLE a ADD CONSTRAINT c CHECK (b in (1, RENAME))":           altersA,
+		"RENAME TABLE a TO t, b TO a, a TO c":                               "rename table a > t b > a a > c",
+		"ALTER TABLE a EXCHANGE PARTITION p WITH TABLE x.b":                 "alter table a + p x.b",
+		"ALTER TABLE a CONVERT PARTITION p TO TABLE b":                      "alter table a + p b",
+		"ALTER TABLE a CONVERT TABLE b TO PARTITION p VALUES LESS THAN (1)": "alter table a +  b",
+		"ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4":                    altersA,
+		"CREATE TABLE a (b INT) WITH SYSTEM VERSIONING":                     "create table a",
+		"CREATE TABLE a LIKE b":                                             "create table a",
+		"CREATE TABLE a AS TABLE b":                                         "create table a copies",
+		"CREATE TABLE a WITH c AS (SELECT 1) SELECT * FROM c":               "create table a copies",
+		"ALTER DATABASE a CHARACTER SET utf8mb4":                            unknown,
+		"ALTER TABLE":                                                       unknown,
+		"CREATE UNIQUE INDEX i USING BTREE ON a (b)":                        "create index a",
+		"CREATE INDEX IF NOT EXISTS i ON x.a (b)":                           "create index x.a",
+		"CREATE TABLE IF NOT EXISTS a (b INT)":                              "create table a",
+		"CREATE TABLE a AS SELECT 1":                                        "create table a copies",
+		"CREATE OR REPLACE TABLE a (b INT)":                                 unknown,
+		"CREATE TEMPORARY TABLE a (b INT)":                                  unknown,
+		"CREATE DEFINER=`a`@`b` TRIGGER t BEFORE INSERT ON a FOR EACH":      "create trigger a",
+		"CREATE OR REPLACE ALGORITHM=MERGE VIEW v AS SELECT 1":              "create view v",
+		"CREATE PROCEDURE p() SELECT 1":                                     "routine p",
+		"DROP FUNCTION IF EXISTS x.f":                                       "routine x.f",
+		"CREATE FUNCTION f RETURNS INT SONAME 'x'":                          unknown,
+		"CREATE":                              unknown,
+		"DROP INDEX i ON a":                   "drop index a",
+		"DROP TABLE IF EXISTS a, x.b CASCADE": "drop table a x.b",
+		"DROP VIEW v, w":                      "drop view v w",
+		"DROP TRIGGER IF EXISTS t":            "drop trigger t",
+		"DROP DATABASE a":                     unknown,
+		"RENAME TABLE a TO b, c WAIT 1 TO d, e NOWAIT TO f": "rename table a > b c > d e > f",
+		"RENAME TABLE a":                unknown,
+		"RENAME TABLE a TO":             unknown,
+		"RENAME TABLE":                  unknown,
+		"RENAME USER a TO b":            unknown,
+		"TRUNCATE a":                    "truncate a",
+		"TRUNCATE TABLE a":              "truncate a",
+		"OPTIMIZE LOCAL TABLE a, b":     "optimize a b",
+		"INSERT INTO a (b) VALUES (1)":  "insert a",
+		"INSERT INTO a SELECT * FROM b": "write a",
+		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1": "write a",
+		"REPLACE INTO a VALUES (1)":                            "write a",
+		"UPDATE a SET b=1":                                     "write",
+		"DELETE FROM a WHERE b=1":                              writes,
+		"WITH c AS (SELECT 1) DELETE FROM a":                   writes,
+		"WITH c AS (SELECT 1) SELECT * FROM c":                 "read",
+		"SET NAMES utf8mb4":                                    "session",
+		"SET FOREIGN_KEY_CHECKS=0":                             "session",
+		"SET GLOBAL a=1":                                       unknown,
+		"SET @@GLOBAL.a=1":                                     unknown,
+		"SET a=(SELECT 1)":                                     unknown,
+		"SET old_alter_table=1":                                unknown,
+		"USE shop":                                             "use shop",
+		"BEGIN":                                                "transaction",
+		one:                                                    "read",
+		"SELECT 1 FOR UPDATE":                                  unknown,
+		"SELECT 1 INTO OUTFILE 'a'":                            unknown,
+		"LOCK TABLES a WRITE":                                  unknown,
+		"CALL p()":                                             unknown,
+		"GRANT ALL ON a TO b":                                  unknown,
+		"/*!40000 ALTER TABLE `a` DISABLE KEYS */":             altersA,
 	} {
 		if got := summary(split(t, script, mysql())[0].Read()); got != want {
 			t.Errorf("%s: got %q, want %q", script, got, want)
@@ -178,20 +189,20 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 func summary(change sqltext.Change) string {
 	parts := []string{string(change.Kind)}
 
-	for _, target := range change.Targets {
+	for i, target := range change.Targets {
 		parts = append(parts, plain(target))
 
-		if to, renamed := change.Renames[target]; renamed {
-			parts = append(parts, ">", plain(to))
+		if i < len(change.Renames) {
+			parts = append(parts, ">", plain(change.Renames[i].To))
 		}
+	}
+
+	for _, other := range change.Others {
+		parts = append(parts, "+", change.Partition, plain(other))
 	}
 
 	if change.Copies {
 		parts = append(parts, "copies")
-	}
-
-	if change.Filtered {
-		parts = append(parts, "filtered")
 	}
 
 	return strings.Join(parts, " ")
@@ -357,6 +368,80 @@ func TestHidesTheValuesOfRowsInMessages(t *testing.T) {
 	change := split(t, "ALTER TABLE a ADD b INT DEFAULT 'x'", mysql())[0]
 	if got := change.Hide("Invalid default value 'x'"); got != "Invalid default value 'x'" {
 		t.Errorf("a definition: %q", got)
+	}
+}
+
+func TestFindsTheQueryOfANewTable(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"CREATE TABLE a AS SELECT * FROM b -- why":                      "SELECT * FROM b",
+		"CREATE TABLE a (c INT) ENGINE=InnoDB (SELECT 1 AS c)":          "(SELECT 1 AS c)",
+		"CREATE TABLE a IGNORE AS WITH x AS (SELECT 1) SELECT * FROM x": "WITH x AS (SELECT 1) SELECT * FROM x",
+		"CREATE TABLE IF NOT EXISTS a TABLE b":                          "TABLE b",
+		"CREATE TABLE a (b INT)":                                        "",
+		"UPDATE a SET b = (SELECT 1)":                                   "",
+	} {
+		if got, _ := split(t, script, mysql())[0].Query(); got != want {
+			t.Errorf("%s: %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestWaitsAsLongAsItTakes(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"ALTER TABLE a NOWAIT ADD b INT":             "ALTER TABLE a ADD b INT",
+		"ALTER TABLE x.a WAIT 5 ADD nowait INT":      "ALTER TABLE x.a ADD nowait INT",
+		"DROP TABLE a, b WAIT 1":                     "DROP TABLE a, b",
+		"RENAME TABLE a WAIT 1 TO b, c NOWAIT TO d":  "RENAME TABLE a TO b, c TO d",
+		"CREATE INDEX i ON a (b) NOWAIT COMMENT 'x'": "CREATE INDEX i ON a (b) COMMENT 'x'",
+		"UPDATE a SET nowait = 1":                    "UPDATE a SET nowait = 1",
+	} {
+		if got := split(t, script, mariadb())[0].Patient(); got != want {
+			t.Errorf("%s: %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestFollowsColumnsToTheirNewName(t *testing.T) {
+	t.Parallel()
+
+	got := split(t, "ALTER TABLE a RENAME COLUMN b TO C, CHANGE COLUMN d e INT, CHANGE f F BIGINT, ADD g INT, MODIFY h INT", mysql())[0].RenamedColumns()
+	if len(got) != 2 || got["c"] != "b" || got["e"] != "d" {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestSaysWhatAWriteDoes(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string][3]bool{
+		"INSERT INTO a SELECT REPLACE(b, 'x', 'y') FROM c":     {true, false, false},
+		"REPLACE INTO a SELECT * FROM b":                       {true, false, true},
+		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1": {true, true, false},
+		"DELETE FROM a":    {false, false, true},
+		"UPDATE a SET b=1": {false, true, false},
+	} {
+		inserts, updates, deletes := split(t, script, mysql())[0].Writes()
+		if got := [3]bool{inserts, updates, deletes}; got != want {
+			t.Errorf("%s: %v", script, got)
+		}
+	}
+}
+
+func TestSeesTablesOnOtherServers(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]bool{
+		"CREATE TABLE a (b INT) ENGINE=FEDERATED CONNECTION='mysql://x'": true,
+		"ALTER TABLE a ENGINE Spider":                                    true,
+		"CREATE TABLE a (engine INT) ENGINE=InnoDB":                      false,
+	} {
+		if got := split(t, script, mysql())[0].Away(); got != want {
+			t.Errorf("%s: %t", script, got)
+		}
 	}
 }
 

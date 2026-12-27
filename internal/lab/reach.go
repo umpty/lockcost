@@ -3,9 +3,12 @@ package lab
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/umpty/lockcost/internal/sqltext"
 )
@@ -13,14 +16,13 @@ import (
 const (
 	skipsMySQL   = 80001
 	skipsMariaDB = 100600
+	waitedLong   = 1205
 )
 
 // Reach is how much of its tables a write keeps locked.
 type Reach struct {
 	// Shares is the part of the rows of each table that others cannot lock any more, from 0 to 1.
 	Shares map[sqltext.Name]float64
-	// Triggers says that more happens than the statement tells.
-	Triggers bool
 	// Indexed says that an index could find the rows, so that the values in production decide how many it reads.
 	Indexed bool
 	Refused error
@@ -29,6 +31,10 @@ type Reach struct {
 // Reach runs a write in a transaction, looks at the rows that are locked, and takes it back.
 func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name) (Reach, error) {
 	reach := Reach{Shares: map[sqltext.Name]float64{}}
+
+	if _, err := l.permit(ctx, statement); err != nil {
+		return reach, err
+	}
 
 	if err := each(ctx, l.mover, "START TRANSACTION"); err != nil {
 		return reach, err
@@ -50,20 +56,12 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 	}
 
 	for _, table := range tables {
-		share, err := l.locked(ctx, table)
+		share, err := l.locked(ctx, table, len(tables) > 1)
 		if err != nil {
 			return reach, err
 		}
 
 		reach.Shares[table] = share
-
-		triggers, err := l.strings(ctx, "SELECT trigger_name FROM information_schema.triggers WHERE event_object_schema = ? AND event_object_table = ?",
-			table.Schema, table.Table)
-		if err != nil {
-			return reach, err
-		}
-
-		reach.Triggers = reach.Triggers || len(triggers) > 0
 	}
 
 	return reach, nil
@@ -104,7 +102,7 @@ func (l *Lab) indexed(ctx context.Context, statement string) (bool, error) {
 }
 
 // locked returns the part of the rows that another session cannot lock.
-func (l *Lab) locked(ctx context.Context, table sqltext.Name) (float64, error) {
+func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (float64, error) {
 	var total, held float64
 
 	if err := l.pool.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table.String()).Scan(&total); err != nil {
@@ -144,7 +142,40 @@ func (l *Lab) locked(ctx context.Context, table sqltext.Name) (float64, error) {
 		return 0, fmt.Errorf("look at the locks of %s: %w", table, err)
 	}
 
+	// These versions only count the locks of all tables together.
+	if several {
+		free, err := l.untouched(ctx, table)
+		if err != nil || free {
+			return 0, err
+		}
+	}
+
 	return min(1, held/total), nil
+}
+
+// untouched reports whether another session can lock every row.
+func (l *Lab) untouched(ctx context.Context, table sqltext.Name) (bool, error) {
+	session, err := l.session(ctx, l.Schema)
+	if err != nil {
+		return false, err
+	}
+
+	defer session.Close() //nolint:errcheck // the session has nothing left to lose
+
+	if err := each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
+		return false, err
+	}
+
+	err = touch(ctx, session, "SELECT 1 FROM "+table.String()+" FOR UPDATE")
+	if said, ok := errors.AsType[*mysql.MySQLError](err); ok && said.Number == waitedLong {
+		return false, each(ctx, session, "ROLLBACK", "SET SESSION innodb_lock_wait_timeout = DEFAULT")
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return true, each(ctx, session, "SET SESSION innodb_lock_wait_timeout = DEFAULT")
 }
 
 // Single reports whether these columns with one value each can only be one row.

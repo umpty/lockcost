@@ -19,6 +19,8 @@ type Report struct {
 	Version string
 	// Production is the version of production, empty when it was not asked.
 	Production string
+	// Different are the settings that the scratch server does not have like production.
+	Different []string
 	// Oldest is how long a transaction was open in production when it was asked.
 	Oldest  time.Duration
 	Limit   time.Duration
@@ -69,6 +71,8 @@ type server struct {
 type production struct {
 	Version string  `json:"version"`
 	Oldest  float64 `json:"oldest_transaction_seconds"`
+	// Different is empty when the scratch server has the settings that decide.
+	Different []string `json:"different_settings"`
 }
 
 type statement struct {
@@ -126,7 +130,7 @@ func (r *Report) JSON(out io.Writer) error {
 	}
 
 	if r.Production != "" {
-		written.Production = &production{Version: r.Production, Oldest: r.Oldest.Seconds()}
+		written.Production = &production{Version: r.Production, Oldest: r.Oldest.Seconds(), Different: append([]string{}, r.Different...)}
 	}
 
 	for i := range r.Answers {

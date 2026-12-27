@@ -60,15 +60,23 @@ type Options struct {
 	Password string
 	// Settings are started with a server that lockcost starts itself, in the spelling of the server.
 	Settings map[string]string
+	// Charset and Collation are what production gives to a table that names none.
+	Charset   string
+	Collation string
 	// Progress gets a line for what takes long.
 	Progress func(string)
 }
 
 // Server is a scratch server that is in use.
 type Server struct {
+	owned
+
 	pool      *sql.DB
 	container string
-	created   []string
+	charset   string
+	collation string
+	// keeper is the session that holds the claim on the server.
+	keeper *sql.Conn
 	// Name is the image or the address without the user.
 	Name string
 	// Version is what the server says about itself.
@@ -85,7 +93,7 @@ func Open(ctx context.Context, options Options) (*Server, error) {
 		return nil, err
 	}
 
-	server := &Server{Name: options.Server}
+	server := &Server{Name: options.Server, charset: options.Charset, collation: options.Collation}
 	if isAddress {
 		server.Name = address.Host
 		if options.Password != "" {
@@ -338,14 +346,8 @@ func (s *Server) accept(ctx context.Context) error {
 		return fmt.Errorf("%s: %w", s.Version, ErrOld)
 	}
 
-	others, err := s.strings(ctx, `SELECT schema_name FROM information_schema.schemata
-		WHERE schema_name NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY schema_name`)
-	if err != nil {
+	if err := s.alone(ctx); err != nil {
 		return err
-	}
-
-	if len(others) > 0 {
-		return fmt.Errorf("%w: %s", ErrNotEmpty, strings.Join(others, ", "))
 	}
 
 	var watched bool
@@ -353,12 +355,11 @@ func (s *Server) accept(ctx context.Context) error {
 		return ErrWatch
 	}
 
-	const watch = "UPDATE performance_schema.setup_instruments SET enabled = 'YES' WHERE name = 'wait/lock/metadata/sql/mdl'"
-	if _, err := s.pool.ExecContext(ctx, watch); err != nil {
-		return fmt.Errorf("watch the locks: %w", err)
+	if err := s.claim(ctx); err != nil {
+		return err
 	}
 
-	return s.create(ctx, helperSchema)
+	return s.watchLocks(ctx)
 }
 
 // DialectOf reads the version that a server reports.
@@ -372,17 +373,6 @@ func DialectOf(version string) sqltext.Dialect {
 	}
 
 	return dialect
-}
-
-// create makes a database and remembers to remove it. It fails when it exists.
-func (s *Server) create(ctx context.Context, schema string) error {
-	if _, err := s.pool.ExecContext(ctx, "CREATE DATABASE "+sqltext.Quote(schema)); err != nil {
-		return fmt.Errorf("create the database %s: %w", schema, err)
-	}
-
-	s.created = append(s.created, schema)
-
-	return nil
 }
 
 func (s *Server) strings(ctx context.Context, query string, arguments ...any) ([]string, error) {
@@ -436,17 +426,7 @@ func (s *Server) stop(ctx context.Context) error {
 		return nil
 	}
 
-	var problems []error
+	err := s.clean(ctx)
 
-	for _, schema := range s.created {
-		if sqltext.System(schema) {
-			continue
-		}
-
-		if _, err := s.pool.ExecContext(ctx, "DROP DATABASE IF EXISTS "+sqltext.Quote(schema)); err != nil {
-			problems = append(problems, fmt.Errorf("remove the database %s: %w", schema, err))
-		}
-	}
-
-	return errors.Join(append(problems, s.pool.Close())...)
+	return errors.Join(err, s.pool.Close())
 }

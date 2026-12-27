@@ -22,6 +22,7 @@ const (
 	DropTrigger   Kind = "drop trigger"
 	CreateView    Kind = "create view"
 	DropView      Kind = "drop view"
+	Routine       Kind = "routine"
 	Write         Kind = "write"
 	Insert        Kind = "insert"
 	Session       Kind = "session"
@@ -42,12 +43,14 @@ type Change struct {
 	Kind Kind
 	// Targets are the tables, views or triggers that the statement names first.
 	Targets []Name
-	// Renames holds the new name of each target that gets one.
-	Renames map[Name]Name
+	// Renames holds the new names, in the order in which the server gives them.
+	Renames []Rename
+	// Others are further tables that the change takes rows from or exchanges them with.
+	Others []Name
+	// Partition is what is exchanged with the first of the others.
+	Partition string
 	// Copies says that a new table is filled from others.
 	Copies bool
-	// Filtered says that a write has a condition or a limit.
-	Filtered bool
 }
 
 // Read tells what the statement changes.
@@ -168,10 +171,10 @@ func (r *cursor) other() Change {
 	case r.take("INSERT", "REPLACE"):
 		return r.insert()
 	case r.take("UPDATE", "DELETE"):
-		return Change{Kind: Write, Filtered: r.has("WHERE", "LIMIT", "JOIN", "USING")}
+		return Change{Kind: Write}
 	case r.take("WITH"):
 		if r.has("UPDATE", "DELETE") {
-			return Change{Kind: Write, Filtered: true}
+			return Change{Kind: Write}
 		}
 
 		return Change{Kind: Read}
@@ -213,7 +216,7 @@ func (r *cursor) insert() Change {
 
 	targets := r.names(1)
 	if r.has("SELECT", "TABLE", "WITH", "DUPLICATE") || r.tokens[0].is("REPLACE") {
-		return Change{Kind: Write, Filtered: true}
+		return Change{Kind: Write, Targets: targets}
 	}
 
 	return Change{Kind: Insert, Targets: targets}
@@ -228,22 +231,41 @@ func (r *cursor) alter() Change {
 
 	r.ifExists()
 
-	change := Change{Kind: AlterTable, Targets: r.names(1), Renames: map[Name]Name{}}
+	change := Change{Kind: AlterTable, Targets: r.names(1)}
 	if len(change.Targets) == 0 {
 		return change
 	}
 
 	for ; r.at < len(r.tokens); r.at++ {
-		if r.depth() == 0 && r.starts() && r.take("RENAME") && !r.peek(0).is("COLUMN", "INDEX", "KEY") {
-			r.take("TO", "AS", "=")
-
-			if to := r.names(1); len(to) > 0 {
-				change.Renames[change.Targets[0]] = to[0]
-			}
+		if r.depth() == 0 && r.starts() {
+			r.clause(&change)
 		}
 	}
 
 	return change
+}
+
+// clause reads what a clause of ALTER TABLE does with the names of tables.
+func (r *cursor) clause(change *Change) {
+	switch {
+	case r.peek(0).is("RENAME") && !r.peek(1).is("COLUMN", "INDEX", "KEY"):
+		r.at++
+		r.take("TO", "AS", "=")
+
+		if to := r.names(1); len(to) > 0 {
+			change.Renames = append(change.Renames, Rename{From: change.Targets[0], To: to[0]})
+		}
+	case r.peek(0).is("EXCHANGE", "CONVERT") && r.peek(1).is("PARTITION", "TABLE"):
+		r.at++
+
+		if r.take("PARTITION") {
+			change.Partition = r.peek(0).value
+			r.at++
+		}
+
+		r.takeAll("WITH", "TO", "TABLE")
+		change.Others = append(change.Others, r.names(1)...)
+	}
 }
 
 func (r *cursor) create() Change {
@@ -258,7 +280,7 @@ func (r *cursor) create() Change {
 	case r.take("TABLE"):
 		r.ifExists()
 
-		change := Change{Kind: CreateTable, Targets: r.names(1), Copies: r.selects()}
+		change := Change{Kind: CreateTable, Targets: r.names(1), Copies: r.query() < len(r.tokens)}
 		if replaced {
 			return Change{Kind: Unknown}
 		}
@@ -278,6 +300,11 @@ func (r *cursor) createOther() Change {
 			r.ifExists()
 
 			return Change{Kind: CreateView, Targets: r.names(1)}
+		case r.peek(0).is("PROCEDURE", "FUNCTION") && !r.has("SONAME"):
+			r.at++
+			r.ifExists()
+
+			return Change{Kind: Routine, Targets: r.names(1)}
 		case r.peek(0).is("PROCEDURE", "FUNCTION", "EVENT", "TEMPORARY", "DATABASE", "SCHEMA", "USER", "ROLE", "SEQUENCE", "SERVER"):
 			return Change{Kind: Unknown}
 		}
@@ -302,6 +329,10 @@ func (r *cursor) drop() Change {
 		r.ifExists()
 
 		return Change{Kind: DropTrigger, Targets: r.names(1)}
+	case r.take("PROCEDURE", "FUNCTION"):
+		r.ifExists()
+
+		return Change{Kind: Routine, Targets: r.names(1)}
 	default:
 		return Change{Kind: Unknown}
 	}
@@ -314,7 +345,7 @@ func (r *cursor) rename() Change {
 
 	r.ifExists()
 
-	change := Change{Kind: RenameTable, Renames: map[Name]Name{}}
+	change := Change{Kind: RenameTable}
 
 	for {
 		from := r.names(1)
@@ -334,7 +365,7 @@ func (r *cursor) rename() Change {
 		}
 
 		change.Targets = append(change.Targets, from[0])
-		change.Renames[from[0]] = to[0]
+		change.Renames = append(change.Renames, Rename{From: from[0], To: to[0]})
 
 		if !r.take(",") {
 			return change
@@ -404,11 +435,6 @@ func (r *cursor) on() []Name {
 	}
 
 	return nil
-}
-
-// selects reports whether the rows of a new table come from a query.
-func (r *cursor) selects() bool {
-	return slices.ContainsFunc(r.tokens[r.at:], func(t token) bool { return t.is("SELECT") })
 }
 
 func (r *cursor) has(words ...string) bool {
@@ -486,11 +512,48 @@ func (s Statement) Builds() bool {
 		"SEQUENCE", "PACKAGE", "TYPE") && !slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("SONAME") })
 }
 
-// Routine reports whether the statement makes a procedure or a function.
-func (s Statement) Routine() bool {
-	return s.tokens[0].is("CREATE") && slices.ContainsFunc(s.tokens[:min(len(s.tokens), definer)], func(t token) bool {
-		return t.is("PROCEDURE", "FUNCTION")
-	})
+// Qualifies reports whether the statement can mean something in this database.
+func (s Statement) Qualifies(schema string) bool {
+	for i, t := range s.tokens {
+		if t.kind != word && t.kind != name || !strings.EqualFold(t.value, schema) {
+			continue
+		}
+
+		if i+1 < len(s.tokens) && s.tokens[i+1].is(".") || i > 0 && s.tokens[i-1].is("USE", "DATABASE", "SCHEMA", "EXISTS") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Makes returns the names of the tables and views that are there after the statement and were not before.
+func (s Statement) Makes() []Name {
+	change := s.Read()
+	made := make([]Name, 0, len(change.Renames)+1)
+
+	for _, rename := range change.Renames {
+		made = append(made, rename.To)
+	}
+
+	if change.Kind == CreateTable || change.Kind == CreateView {
+		return append(made, change.Targets...)
+	}
+
+	reader := cursor{tokens: s.tokens}
+	if !reader.take("CREATE") {
+		return made
+	}
+
+	reader.takeAll("OR", "REPLACE")
+
+	if reader.take("TABLE", "SEQUENCE") {
+		reader.ifExists()
+
+		return append(made, reader.names(1)...)
+	}
+
+	return made
 }
 
 // definer is how many tokens CREATE DEFINER = a @ b PROCEDURE has at most.

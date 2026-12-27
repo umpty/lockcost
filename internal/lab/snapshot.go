@@ -59,6 +59,10 @@ func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, er
 	}
 
 	for _, name := range all {
+		if !l.owns(name) {
+			return nil, fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
+		}
+
 		if !slices.Contains(names, name) {
 			snapshot.others = append(snapshot.others, name)
 
@@ -245,8 +249,7 @@ func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context
 }
 
 func (l *Lab) views(ctx context.Context) (map[sqltext.Name]string, error) {
-	rows, err := l.pool.QueryContext(ctx, `SELECT table_schema, table_name, view_definition FROM information_schema.views
-		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')`)
+	rows, err := l.pool.QueryContext(ctx, `SELECT table_schema, table_name, view_definition FROM information_schema.views`)
 	if err != nil {
 		return nil, fmt.Errorf("read the views: %w", err)
 	}
@@ -265,7 +268,9 @@ func (l *Lab) views(ctx context.Context) (map[sqltext.Name]string, error) {
 			return nil, fmt.Errorf("read the views: %w", err)
 		}
 
-		views[name] = query
+		if l.ownsSchema(name.Schema) {
+			views[name] = query
+		}
 	}
 
 	return views, rows.Err() //nolint:wrapcheck // it cannot be about anything else
@@ -281,6 +286,10 @@ func (l *Lab) show(ctx context.Context, views map[sqltext.Name]string) error {
 	for name, query := range now {
 		if views[name] == query {
 			continue
+		}
+
+		if !l.owns(name) {
+			return fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
 		}
 
 		if err := each(ctx, l.admin, "DROP VIEW "+name.String()); err != nil {
@@ -333,6 +342,10 @@ func (l *Lab) clear(ctx context.Context, others []sqltext.Name) error {
 	for _, name := range now {
 		if slices.Contains(others, name) {
 			continue
+		}
+
+		if !l.owns(name) {
+			return fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
 		}
 
 		if err := each(ctx, l.admin, "DROP TABLE "+name.String()); err != nil {
@@ -440,6 +453,12 @@ func (l *Lab) verify(ctx context.Context, name sqltext.Name, wanted Hidden) erro
 	}
 
 	made.RowFormat, wanted.RowFormat = strings.ToLower(made.RowFormat), strings.ToLower(wanted.RowFormat)
+
+	// Every column that is added has to be dropped again, so one version alone cannot be made. Two do the same.
+	if wanted.Versions == 1 && made.Versions == fewestVersions {
+		made.Versions = 1
+	}
+
 	if made != wanted {
 		return fmt.Errorf("%w: %+v instead of %+v", errState, made, wanted)
 	}

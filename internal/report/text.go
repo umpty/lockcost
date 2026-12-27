@@ -72,7 +72,16 @@ func (p *printer) head(r *Report) {
 	if r.Production == "" {
 		p.out.WriteString(". Production was not asked: its version, sizes and settings are not known\n")
 	} else {
-		p.out.WriteString(", the version of production\n")
+		there, _, _ := strings.Cut(strings.TrimPrefix(r.Production, "5.5.5-"), "-")
+		if there == version {
+			p.out.WriteString(", the version of production\n")
+		} else {
+			p.out.WriteString(". Production has " + Visible(there) + "\n")
+		}
+	}
+
+	if len(r.Different) > 0 {
+		fmt.Fprintf(&p.out, "%s %s\n", p.paint("33", "OTHER SETTINGS"), Visible(strings.Join(r.Different, ", ")))
 	}
 }
 

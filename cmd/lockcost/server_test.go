@@ -354,6 +354,8 @@ type answered struct {
 	Waits   []waiting `json:"waits"`
 	Seconds *seconds  `json:"seconds"`
 	Notes   []noted   `json:"notes"`
+
+	Unmeasured string `json:"unmeasured"`
 }
 
 type named struct {

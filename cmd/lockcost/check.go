@@ -29,6 +29,7 @@ var (
 	errNoServer  = errors.New("name the server of production: --server mysql:8.4.13, or --facts with the answers of production")
 	errTooLarge  = errors.New("larger than 64 MB: a schema is made without rows, with --no-data")
 	errVersions  = errors.New("the versions differ, and with them the answers")
+	errSettings  = errors.New("the settings differ, and with them the answers")
 	errTwice     = errors.New("only one of the inputs can be -")
 	errColor     = errors.New("--color takes auto, always or never")
 	errLimit     = errors.New("--limit cannot be negative")
@@ -97,7 +98,7 @@ The scratch server is a container that lockcost starts and removes, or an empty 
 	flags.StringVar(&chosen.schema, "schema", "", "file with the tables before the migration, from mysqldump --no-data --skip-lock-tables")
 	flags.StringVar(&chosen.facts, "facts", "", "file with what production answered to lockcost questions")
 	flags.DurationVar(&chosen.limit, "limit", usualLimit, "how long a table may be locked before it is a finding")
-	flags.BoolVar(&chosen.another, "other-version", false, "go on when the scratch server has another version than production")
+	flags.BoolVar(&chosen.another, "other-version", false, "go on when the scratch server has another version than production, or other settings")
 	flags.BoolVar(&chosen.json, "json", false, "write one JSON document")
 	flags.BoolVar(&chosen.quiet, "quiet", false, "write no progress")
 	flags.StringVar(&chosen.color, "color", "auto", "auto, always or never")
@@ -176,7 +177,16 @@ func check(ctx context.Context, chosen *settings, migration string) (err error) 
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
-	defer func() { err = errors.Join(err, server.Close(ctx)) }()
+	defer func() {
+		// Something that is left on a server has to be known, also when the exit code would only tell about findings.
+		if left := server.Close(ctx); left != nil {
+			if _, only := errors.AsType[result](err); only {
+				err = nil
+			}
+
+			err = errors.Join(err, left)
+		}
+	}()
 
 	found, err := chosen.judge(ctx, server, known, given)
 	if err != nil {
@@ -232,6 +242,7 @@ func (s *settings) options(known *facts.Facts) (lab.Options, error) {
 	}
 
 	options.Settings = known.ServerSettings()
+	options.Charset, options.Collation = options.Settings["character_set_server"], options.Settings["collation_server"]
 
 	if options.Server == "" {
 		image, err := known.Image()
@@ -284,6 +295,19 @@ func (s *settings) judge(ctx context.Context, server *lab.Server, known *facts.F
 	err = laboratory.Load(ctx, given.schema)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if known != nil {
+		different, err := laboratory.Adopt(ctx, known.ServerSettings())
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the lab says what it did
+		}
+
+		if len(different) > 0 && !s.another {
+			return nil, fmt.Errorf("%w: %s. Leave --server out, change it, or add --other-version", errSettings, strings.Join(different, ", "))
+		}
+
+		found.Different = different
 	}
 
 	found.Answers, err = s.answers(ctx, judge.New(laboratory, known), statements)

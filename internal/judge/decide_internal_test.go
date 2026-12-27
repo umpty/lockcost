@@ -28,6 +28,8 @@ func one(t *testing.T, text string) sqltext.Statement {
 	return read
 }
 
+func judging(known *facts.Facts) *Judge { return New(&lab.Lab{Server: &lab.Server{}}, known) }
+
 // took is a sight of two runs, in which readers and writers stood still this long during the second.
 func took(small, large, reads, writes time.Duration) *sight {
 	stall := lab.Stall{Table: sqltext.Name{Table: orders}, Reads: reads, Writes: writes}
@@ -75,7 +77,7 @@ func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
 			t.Parallel()
 
 			answer := &Answer{Statement: one(t, test.statement)}
-			decide(answer, &test.said, test.seen)
+			judging(nil).decide(answer, &subject{}, &test.said, test.seen)
 
 			if answer.Verdict != test.want || !slices.Equal(answer.Stopped, test.stopped) {
 				t.Errorf("%s on %q, want %s on %q", answer.Verdict, answer.Stopped, test.want, test.stopped)
@@ -115,7 +117,7 @@ func TestCarriesTheTimeOverToProduction(t *testing.T) {
 	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: 4000000, Data: 3 << 30, Indexes: 1 << 30}}}
 
 	answer := &Answer{Verdict: WritesWait, Rewrites: true}
-	New(nil, known).estimate(answer, about, took(300*time.Millisecond, time.Second, 0, 0))
+	judging(known).estimate(answer, about, took(300*time.Millisecond, time.Second, 0, 0))
 
 	// A thousand times the rows and the bytes, from the faster run on, and the disk on top of the slower one.
 	if answer.Time == nil || answer.Time.Low != 400*time.Second || answer.Time.High < 1500*time.Second || answer.Time.High > 2*time.Hour {
@@ -127,7 +129,7 @@ func TestCarriesTheTimeOverToProduction(t *testing.T) {
 	}
 
 	unknown := &Answer{Verdict: Online}
-	New(nil, nil).estimate(unknown, about, took(300*time.Millisecond, time.Second, 0, 0))
+	judging(nil).estimate(unknown, about, took(300*time.Millisecond, time.Second, 0, 0))
 
 	if unknown.Time != nil || unknown.Unmeasured == "" {
 		t.Errorf("without facts = %+v", unknown)
@@ -145,7 +147,7 @@ func TestShortGrowthCountsOnlyWhenTheTableIsLarge(t *testing.T) {
 		known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: table}}
 		answer := &Answer{Verdict: AllWait, Stopped: []string{orders}}
 
-		New(nil, known).estimate(answer, about, took(5*time.Millisecond, 60*time.Millisecond, 0, 0))
+		judging(known).estimate(answer, about, took(5*time.Millisecond, 60*time.Millisecond, 0, 0))
 
 		if answer.Verdict != want || (answer.Time == nil) != (want == Moment) {
 			t.Errorf("%d times as large: %s, %+v", scale, answer.Verdict, answer.Time)
@@ -161,7 +163,7 @@ func TestSmallTablesAreMeasuredAsTheyAre(t *testing.T) {
 
 	for rows, want := range map[int64][]int64{0: {1, 1}, 100: {25, 100}, 1 << 40: {1 << 20, 2000000}} {
 		known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: rows, Data: rows * 16}}}
-		if got := New(nil, known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
+		if got := judging(known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
 			t.Errorf("%d rows are measured with %d, want %d", rows, got, want)
 		}
 	}

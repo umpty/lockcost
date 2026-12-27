@@ -40,7 +40,32 @@ type Table struct {
 	Indexes int64
 	Engine  string
 	Hidden  lab.Hidden
+	// Free is the room in its files that no row takes, and File how large they are. Both are read from the disk,
+	// and all other sizes are what the server counted the last time it looked.
+	Free int64
+	File int64
+	// Unknown says that the migration left the table with rows that cannot be counted here.
+	Unknown bool
 }
+
+const (
+	doubtful = 2
+	slack    = 8 << 20
+)
+
+// Stale says that the statistics of the server do not fit the files of the table, so that its size is not known.
+func (t *Table) Stale() bool {
+	if t.File == 0 {
+		return false
+	}
+
+	used := max(0, t.File-t.Free)
+
+	return used > doubtful*t.Bytes()+slack || t.Bytes() > doubtful*t.File+slack || t.Rows == 0 && used > slack
+}
+
+// Sized says that the size of the table can be used.
+func (t *Table) Sized() bool { return !t.Unknown && !t.Stale() }
 
 // Bytes is what the table takes with its indexes.
 func (t *Table) Bytes() int64 { return t.Data + t.Indexes }
@@ -78,6 +103,9 @@ type answer struct {
 	Rows         whole   `json:"rows"`
 	Data         whole   `json:"data"`
 	Indexes      whole   `json:"indexes"`
+	Free         whole   `json:"free"`
+	Space        string  `json:"space"`
+	Size         whole   `json:"size"`
 	Stored       string  `json:"stored"`
 	Columns      whole   `json:"columns"`
 	Inside       string  `json:"inside"`
@@ -97,6 +125,7 @@ func Read(source io.Reader) (*Facts, error) {
 
 	var (
 		inside   []*answer
+		spaces   []*answer
 		ended    bool
 		hasStart bool
 	)
@@ -116,6 +145,8 @@ func Read(source io.Reader) (*Facts, error) {
 
 		if read.Inside != "" {
 			inside = append(inside, &read)
+		} else if read.Space != "" {
+			spaces = append(spaces, &read)
 		} else if err := facts.take(&read); err != nil {
 			return nil, err
 		}
@@ -125,7 +156,7 @@ func Read(source io.Reader) (*Facts, error) {
 		return nil, fmt.Errorf("read the facts: %w", err)
 	}
 
-	if err := facts.finish(inside, hasStart, ended); err != nil {
+	if err := facts.finish(inside, spaces, hasStart, ended); err != nil {
 		return nil, err
 	}
 
@@ -152,12 +183,14 @@ func (f *Facts) take(read *answer) error {
 		}
 
 		f.Version, f.Build, f.Schema = read.Version, read.Build, *read.Schema
+	case read.Variable == "tx_isolation":
+		f.Settings["transaction_isolation"] = read.Value
 	case read.Variable != "":
 		f.Settings[read.Variable] = read.Value
 	case read.Table != "":
 		if read.Type != "VIEW" {
 			f.Tables[read.Table] = Table{
-				Rows: int64(read.Rows), Data: int64(read.Data), Indexes: int64(read.Indexes), Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format},
+				Rows: int64(read.Rows), Data: int64(read.Data), Indexes: int64(read.Indexes), Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format}, Free: int64(read.Free),
 			}
 		}
 	case read.Stored != "":
@@ -174,7 +207,7 @@ func (f *Facts) take(read *answer) error {
 	return nil
 }
 
-func (f *Facts) finish(inside []*answer, hasStart, ended bool) error {
+func (f *Facts) finish(inside, spaces []*answer, hasStart, ended bool) error {
 	switch {
 	case !hasStart:
 		return ErrFormat
@@ -184,14 +217,18 @@ func (f *Facts) finish(inside []*answer, hasStart, ended bool) error {
 		return ErrCut
 	}
 
+	files := map[string]int64{}
+	for _, found := range spaces {
+		files[table(found.Space)] += int64(found.Size)
+	}
+
 	plain := map[string][]*answer{}
 
 	for _, found := range inside {
-		name, _, _ := strings.Cut(strings.Replace(found.Inside, "#P#", "#p#", 1), "#p#")
-		plain[name] = append(plain[name], found)
+		plain[table(found.Inside)] = append(plain[table(found.Inside)], found)
 	}
 
-	for name, table := range f.Tables {
+	for name, known := range f.Tables {
 		candidates := plain[f.Schema+"/"+name]
 		if len(candidates) == 0 {
 			candidates = inside
@@ -201,34 +238,116 @@ func (f *Facts) finish(inside []*answer, hasStart, ended bool) error {
 
 		for _, found := range candidates {
 			if pattern.MatchString(found.Inside) {
-				table.Hidden.Versions = max(table.Hidden.Versions, int(found.Versions))
-				table.Hidden.DocumentID = table.Hidden.DocumentID || int(found.Columns) > table.Hidden.Stored+lab.SystemColumns
+				known.Hidden.Versions = max(known.Hidden.Versions, int(found.Versions))
+				known.Hidden.DocumentID = known.Hidden.DocumentID || int(found.Columns) > known.Hidden.Stored+lab.SystemColumns
 			}
 		}
 
-		f.Tables[name] = table
+		if size, direct := files[f.Schema+"/"+name]; direct {
+			known.File = size
+			f.Tables[name] = known
+
+			continue
+		}
+
+		for file, size := range files {
+			if pattern.MatchString(file) {
+				known.File += size
+			}
+		}
+
+		f.Tables[name] = known
 	}
 
 	return nil
+}
+
+// table returns the file name of a table without that of its partition.
+func table(file string) string {
+	name, _, _ := strings.Cut(strings.Replace(file, "#P#", "#p#", 1), "#p#")
+
+	return name
 }
 
 func (f *Facts) on(setting string) bool {
 	return strings.EqualFold(f.Settings[setting], "ON") || f.Settings[setting] == "1"
 }
 
-// Rename lets a table be found under the name that the migration gives it.
+// Table returns what is known of a table, with its name in this database.
+func (f *Facts) Table(name sqltext.Name) (Table, bool) {
+	if f == nil || name.Schema != f.Schema {
+		return Table{}, false
+	}
+
+	found, known := f.Tables[name.Table]
+
+	return found, known
+}
+
+func (f *Facts) set(name sqltext.Name, table Table) {
+	if f != nil && name.Schema == f.Schema {
+		f.Tables[name.Table] = table
+	}
+}
+
+// Forget is for a table that is gone.
+func (f *Facts) Forget(name sqltext.Name) {
+	if f != nil && name.Schema == f.Schema {
+		delete(f.Tables, name.Table)
+	}
+}
+
+// Rename moves what is known of a table to its new name.
 func (f *Facts) Rename(from, to sqltext.Name) {
-	if f == nil || from.Schema != f.Schema {
+	table, known := f.Table(from)
+	f.Forget(from)
+	f.Forget(to)
+
+	if known {
+		f.set(to, table)
+	}
+}
+
+// Empty is for a table that was just made, or that lost its rows.
+func (f *Facts) Empty(name sqltext.Name) {
+	table, _ := f.Table(name)
+	f.set(name, Table{Engine: table.Engine, Hidden: table.Hidden})
+}
+
+// Bare reports whether the table is only known to be there, without a row.
+func (f *Facts) Bare(name sqltext.Name) bool {
+	table, known := f.Table(name)
+
+	return known && table.Rows == 0 && !table.Unknown
+}
+
+// Blur is for a table that got rows of which nobody knows how many.
+func (f *Facts) Blur(name sqltext.Name) {
+	table, _ := f.Table(name)
+	table.Unknown = true
+	f.set(name, table)
+}
+
+// Grow is for a table that got the rows of others. It counts all of them, because a condition can let all pass.
+func (f *Facts) Grow(name sqltext.Name, from []sqltext.Name) {
+	table, known := f.Table(name)
+	if !known {
 		return
 	}
 
-	if table, known := f.Tables[from.Table]; known {
-		delete(f.Tables, from.Table)
+	for _, source := range from {
+		given, known := f.Table(source)
+		if !known || !given.Sized() {
+			f.Blur(name)
 
-		if to.Schema == f.Schema {
-			f.Tables[to.Table] = table
+			return
 		}
+
+		table.Rows, table.Data, table.Indexes = table.Rows+given.Rows, table.Data+given.Data, table.Indexes+given.Indexes
 	}
+
+	table.File, table.Free = 0, 0
+	f.set(name, table)
 }
 
 // Logged says that the server writes what replicas follow.
@@ -257,9 +376,10 @@ func (f *Facts) ServerSettings() map[string]string {
 	settings := map[string]string{}
 
 	for _, name := range []string{
-		"alter_algorithm", "character_set_server", "collation_server", "explicit_defaults_for_timestamp", "innodb_default_row_format",
+		"alter_algorithm", "character_set_server", "collation_server", "explicit_defaults_for_timestamp", "foreign_key_checks",
+		"innodb_autoinc_lock_mode", "innodb_default_row_format",
 		"innodb_file_per_table", "innodb_instant_alter_column_allowed", "innodb_page_size", "innodb_sort_buffer_size", "innodb_strict_mode",
-		"lower_case_table_names", "old_alter_table", "old_mode", "sql_mode",
+		"lower_case_table_names", "old_alter_table", "old_mode", "sql_mode", "transaction_isolation",
 	} {
 		if value, known := f.Settings[name]; known {
 			settings[name] = value

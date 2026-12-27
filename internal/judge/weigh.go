@@ -27,7 +27,7 @@ const (
 	assumedRow  = 160
 	wideBuffer  = 256 << 20
 	leastBuffer = 8 << 20
-	mostTables  = 8
+	mostTables  = 32
 	mostRows    = 2000000
 
 	// steady is the time that a run may take more on a larger table without counting as growth.
@@ -42,7 +42,6 @@ const (
 	mostGrowth = 0.2
 	lowEnd     = 0.4
 	highEnd    = 1.5
-	disturbed  = 2
 )
 
 // word is what the server says when it is asked how it would do a statement.
@@ -92,6 +91,11 @@ func set(value string) bool { return value != "" && value != "DEFAULT" }
 func (j *Judge) ask(ctx context.Context, statement sqltext.Statement, about *subject, ways []sqltext.Clauses) (word, error) {
 	if err := j.lab.Restore(ctx, about.kept, nil); err != nil {
 		return word{}, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	// MySQL takes INSTANT for an exchange of partitions, and then reads the whole table under a lock.
+	if len(about.change.Others) > 0 {
+		return word{}, nil
 	}
 
 	var said []string
@@ -159,9 +163,9 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 		said.guard = ""
 	}
 
-	decide(answer, &said, seen)
+	j.decide(answer, about, &said, seen)
 
-	err = j.doubt(ctx, answer, about)
+	err = j.refusable(ctx, answer, about)
 	if err != nil {
 		return err
 	}
@@ -172,8 +176,8 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 	return nil
 }
 
-// doubt looks at what happens when a table in production refuses INSTANT, which its definition does not show.
-func (j *Judge) doubt(ctx context.Context, answer *Answer, about *subject) error {
+// refusable looks at what happens when a table in production refuses INSTANT, which its definition does not show.
+func (j *Judge) refusable(ctx context.Context, answer *Answer, about *subject) error {
 	if answer.Verdict != Moment || answer.Algorithm != instant || answer.Statement.Asked().Algorithm == instant || j.known(about.targets) {
 		return nil
 	}
@@ -204,11 +208,7 @@ func (j *Judge) doubt(ctx context.Context, answer *Answer, about *subject) error
 
 func (j *Judge) known(tables []sqltext.Name) bool {
 	return !slices.ContainsFunc(tables, func(name sqltext.Name) bool {
-		if j.facts == nil || name.Schema != j.facts.Schema {
-			return true
-		}
-
-		_, known := j.facts.Tables[name.Table]
+		_, known := j.facts.Table(name)
 
 		return !known
 	})
@@ -405,17 +405,17 @@ func watched(about *subject) []sqltext.Name {
 func (j *Judge) rows(ctx context.Context, about *subject, size *sizing, rows int64) (int64, error) {
 	counts := map[sqltext.Name]int64{}
 
-	for _, name := range about.around {
-		if about.before[name] == nil {
+	// The tables that a key refers to come first, and all others that the statement is about are as large as they should be.
+	for _, name := range about.beside(size.table) {
+		if about.before[name] == nil || about.change.Partition != "" && !slices.Contains(about.around, name) {
 			continue
 		}
 
-		count := int64(fewRows)
-		if len(about.around) <= mostTables {
-			count = max(count, min(rows*half, int64(float64(rows)*j.share(name, size))))
-		}
+		count := max(int64(fewRows), min(rows*half, int64(float64(rows)*j.share(name, size))))
 
-		made, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: count, Shape: about.before[name], Shapes: about.before, Parents: counts})
+		made, err := j.lab.Fill(ctx, &lab.Filling{
+			Table: name, Rows: count, Shape: about.before[name], After: about.after[name], Shapes: about.before, Parents: counts, Renamed: about.renamed,
+		})
 		if err != nil && !errors.Is(err, lab.ErrRows) {
 			return 0, err //nolint:wrapcheck // the lab says what it did
 		}
@@ -423,19 +423,44 @@ func (j *Judge) rows(ctx context.Context, about *subject, size *sizing, rows int
 		counts[name] = made
 	}
 
-	return j.lab.Fill(ctx, &lab.Filling{ //nolint:wrapcheck // the lab says what it did
+	made, err := j.lab.Fill(ctx, &lab.Filling{
 		Table: size.table, Rows: rows, RowBytes: size.rowBytes, Shape: about.before[size.table], After: about.after[size.table],
-		Shapes: about.before, Parents: counts,
+		Shapes: about.before, Parents: counts, Renamed: about.renamed,
 	})
+	if err != nil {
+		return made, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	return made, j.partner(ctx, about)
+}
+
+// partner gives the table that is exchanged with a partition rows that belong there.
+func (j *Judge) partner(ctx context.Context, about *subject) error {
+	if about.change.Partition == "" || len(about.targets) <= 1 || about.before[about.targets[1]] == nil {
+		return nil
+	}
+
+	made, err := j.lab.Mirror(ctx, about.targets[1], about.targets[0], about.change.Partition)
+	if err == nil && made < fewRows {
+		err = fmt.Errorf("%w: none belong in the partition %s", lab.ErrRows, about.change.Partition)
+	}
+
+	return err
+}
+
+// beside lists the other tables of a change, those that keys refer to first.
+func (s *subject) beside(table sqltext.Name) []sqltext.Name {
+	return slices.DeleteFunc(slices.Concat(s.around, s.targets), func(n sqltext.Name) bool { return n == table })
 }
 
 // share is how many rows another table has for each row of the one that is measured.
 func (j *Judge) share(name sqltext.Name, size *sizing) float64 {
-	if j.facts == nil || size.real.Rows == 0 {
+	table, known := j.facts.Table(name)
+	if !known || !table.Sized() || size.real.Rows == 0 {
 		return 1.0 / fewRows
 	}
 
-	return float64(j.facts.Tables[name.Table].Rows) / float64(size.real.Rows)
+	return float64(table.Rows) / float64(size.real.Rows)
 }
 
 func growth(seen *sight) float64 {

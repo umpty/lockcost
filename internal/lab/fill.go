@@ -210,6 +210,10 @@ type Filling struct {
 	Parents map[sqltext.Name]int64
 	// Shapes are those of the parents.
 	Shapes map[sqltext.Name]*Shape
+	// Offset is where the numbers start that values are made from, so that they differ from those of other tables.
+	Offset int64
+	// Renamed tells the old names of columns by their new ones.
+	Renamed map[string]string
 }
 
 // Fill makes rows and returns how many the table took.
@@ -224,7 +228,7 @@ func (l *Lab) Fill(ctx context.Context, filling *Filling) (int64, error) {
 	}
 
 	insert := "INSERT IGNORE INTO " + filling.Table.String() + " (" + strings.Join(columns, ", ") + ") SELECT " +
-		strings.Join(values, ", ") + " FROM " + helperSchema + ".numbers WHERE n > %d AND n <= %d ORDER BY n"
+		strings.Join(values, ", ") + " FROM " + helperSchema + ".numbers WHERE "
 
 	var (
 		made  int64
@@ -232,7 +236,7 @@ func (l *Lab) Fill(ctx context.Context, filling *Filling) (int64, error) {
 	)
 
 	for from := int64(0); from < filling.Rows && empty < emptyRounds; from += batch {
-		result, err := l.admin.ExecContext(ctx, fmt.Sprintf(insert, from, min(from+batch, filling.Rows)))
+		result, err := l.admin.ExecContext(ctx, insert+fmt.Sprintf("n > %d AND n <= %d ORDER BY n", from, min(from+batch, filling.Rows)))
 		if err != nil {
 			return made, fmt.Errorf("%w: %s: %w", ErrRows, filling.Table, err)
 		}
@@ -254,6 +258,16 @@ func (l *Lab) Fill(ctx context.Context, filling *Filling) (int64, error) {
 	}
 
 	return made, nil
+}
+
+// Mirror gives a table the rows that another one has in one of its partitions, so that the two can be exchanged.
+func (l *Lab) Mirror(ctx context.Context, table, from sqltext.Name, partition string) (int64, error) {
+	result, err := l.admin.ExecContext(ctx, "INSERT INTO "+table.String()+" SELECT * FROM "+from.String()+" PARTITION ("+sqltext.Quote(partition)+")")
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s: %w", ErrRows, table, err)
+	}
+
+	return result.RowsAffected() //nolint:wrapcheck // it cannot fail with this driver
 }
 
 // count fills the table of numbers that rows are made from.
@@ -304,7 +318,7 @@ func (f *Filling) expressions() (columns, values []string, err error) {
 }
 
 func (f *Filling) expression(read *column, length int64) (string, error) {
-	source := number{n: "n", salt: read.name, unique: f.unique(read.name), ordered: read.name == f.Shape.primary}
+	source := number{n: fmt.Sprintf("(n + %d)", f.Offset), salt: read.name, unique: f.unique(read.name), ordered: read.name == f.Shape.primary}
 
 	found, refers := f.Shape.parents[read.name]
 	if !refers && f.After != nil {
@@ -329,7 +343,7 @@ func (f *Filling) expression(read *column, length int64) (string, error) {
 	}
 
 	if f.After != nil {
-		if at := slices.IndexFunc(f.After.columns, func(c column) bool { return strings.EqualFold(c.name, read.name) }); at >= 0 {
+		if at := slices.IndexFunc(f.After.columns, func(c column) bool { return strings.EqualFold(before(f.Renamed, c.name), read.name) }); at >= 0 {
 			fitted, fits := read.fitting(&f.After.columns[at], length)
 
 			return fitted.value(source, fits)
@@ -337,6 +351,15 @@ func (f *Filling) expression(read *column, length int64) (string, error) {
 	}
 
 	return read.value(source, length)
+}
+
+// before returns the name that a column had before the change.
+func before(renamed map[string]string, name string) string {
+	if old, known := renamed[strings.ToLower(name)]; known {
+		return old
+	}
+
+	return name
 }
 
 func (f *Filling) unique(name string) bool {

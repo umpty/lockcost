@@ -44,6 +44,11 @@ type Run struct {
 
 // Run runs a statement as it was written. Meanwhile other sessions read and write the watched tables.
 func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name) (Run, error) {
+	read, err := l.permit(ctx, statement)
+	if err != nil {
+		return Run{}, err
+	}
+
 	before, err := l.identities(ctx)
 	if err != nil {
 		return Run{}, err
@@ -64,7 +69,7 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run := Run{}
 	started := time.Now()
 
-	copied, refused := l.move(ctx, statement)
+	copied, refused := l.carry(ctx, read)
 
 	ended := time.Now()
 
@@ -89,21 +94,59 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 		return run, err
 	}
 
-	for name, id := range before {
-		if now, still := after[name]; still && now != id {
-			run.Rebuilt = true
-		}
-	}
+	run.Rebuilt = rebuilt(before, after)
 
 	return run, nil
 }
 
-// move runs a statement in the session that migrates and returns how many rows went through the server.
-func (l *Lab) move(ctx context.Context, statement string) (int64, error) {
+// rebuilt reports whether a table was written anew. Its number changes then, also when it gets another name in the same
+// statement. Tables that only change places keep theirs.
+func rebuilt(before, after map[string]int64) bool {
+	left, came := map[int64]bool{}, map[int64]bool{}
+
+	for _, id := range before {
+		left[id] = true
+	}
+
+	for _, id := range after {
+		if !left[id] {
+			came[id] = true
+		}
+
+		delete(left, id)
+	}
+
+	return len(left) > 0 && len(came) > 0
+}
+
+// permit reads a statement and refuses one that could reach what does not belong to this run.
+func (l *Lab) permit(ctx context.Context, statement string) (sqltext.Statement, error) {
 	read, err := sqltext.One(statement, 1, l.Dialect)
 	if err != nil {
-		return 0, err //nolint:wrapcheck // it says what is wrong with the statement
+		return read, err //nolint:wrapcheck // it says what is wrong with the statement
 	}
+
+	if err := l.allowed(ctx, read); err != nil {
+		return read, err
+	}
+
+	l.announce(read)
+
+	return read, nil
+}
+
+func (l *Lab) move(ctx context.Context, statement string) (int64, error) {
+	read, err := l.permit(ctx, statement)
+	if err != nil {
+		return 0, err
+	}
+
+	return l.carry(ctx, read)
+}
+
+// carry runs a statement in the session that migrates and returns how many rows went through the server.
+func (l *Lab) carry(ctx context.Context, read sqltext.Statement) (int64, error) {
+	statement := read.Patient()
 
 	if read.Read().Kind == sqltext.Optimize {
 		return 0, l.maintain(ctx, statement)
