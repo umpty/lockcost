@@ -190,6 +190,17 @@ func TestProveAnswers(t *testing.T) {
 		count++
 	}
 
+	// The server counts a table again some ten seconds after much of it changed.
+	if slices.ContainsFunc(cases, func(one proof) bool { return one.late != "" }) {
+		time.Sleep(15 * time.Second)
+	}
+
+	for i, one := range cases {
+		if late := steps(one.late, i); len(late) > 0 {
+			made.do(t, late...)
+		}
+	}
+
 	answers, facts := made.ask(t, migration.String())
 
 	// Not every server believes statistics that were changed behind its back.
@@ -258,7 +269,7 @@ func (p *production) build(t *testing.T, i int, one proof, filled bool) {
 		todo = append(todo, fmt.Sprintf("INSERT INTO k%d SELECT id, id FROM base WHERE id <= %d", i, rows))
 	}
 
-	p.do(t, slices.Concat(todo, []string{"ANALYZE TABLE t" + number}, steps(one.late, i))...)
+	p.do(t, slices.Concat(todo, []string{"ANALYZE TABLE t" + number})...)
 }
 
 // guarded tries the form that is printed to be run, on tables with the same history and hardly any rows.
