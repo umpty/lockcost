@@ -190,20 +190,18 @@ func TestProveAnswers(t *testing.T) {
 		count++
 	}
 
+	answers, facts := made.ask(t, migration.String())
+
 	// Not every server believes statistics that were changed behind its back.
 	for i := range cases {
-		if cases[i].late == "" {
-			continue
-		}
-
-		if rows := made.count(t, "SELECT table_rows FROM information_schema.tables WHERE table_schema = 'shop' AND table_name = 't"+strconv.Itoa(i)+"'"); rows > 0 {
-			t.Logf("t%d still has the right statistics, %d rows", i, rows)
+		counted := regexp.MustCompile(`"table": "t` + strconv.Itoa(i) + `",.*"rows": ([0-9]+),`).FindStringSubmatch(facts)
+		if cases[i].late != "" && (counted == nil || counted[1] != "0") {
+			t.Logf("t%d still has the right statistics: %v", i, counted)
 
 			cases[i].unsized = false
 		}
 	}
 
-	answers := made.ask(t, migration.String())
 	if len(answers) != count {
 		t.Fatalf("%d answers for %d statements", len(answers), count)
 	}
@@ -281,12 +279,12 @@ func (p *production) guarded(t *testing.T, i int, one proof, answer answered) {
 }
 
 // ask follows the README: the questions, the dump and the check.
-func (p *production) ask(t *testing.T, migration string) []answered {
+func (p *production) ask(t *testing.T, migration string) (statements []answered, facts string) {
 	t.Helper()
 
 	directory := t.TempDir()
 	questions, _, _ := program(t, nil, "questions")
-	facts := p.answer(t, questions)
+	facts = p.answer(t, questions)
 	schema := docker(t, "exec", "--env", "MYSQL_PWD=lab", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
 
 	for name, content := range map[string]string{"facts.json": facts, "schema.sql": schema, "migration.sql": migration} {
@@ -305,7 +303,7 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 		t.Fatalf("%v in %s\n%s", err, out, problems)
 	}
 
-	return document.Statements
+	return document.Statements, facts
 }
 
 // rest waits until the changed pages of the cases before are on the disk. The times are meant for a server without other work.
