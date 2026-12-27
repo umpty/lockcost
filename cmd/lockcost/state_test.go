@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +32,10 @@ DELIMITER ;
 
 // known writes facts in which orders is large and customers has 20 rows.
 func known(version, build string, more ...string) string {
-	lines := []string{
+	lines := make([]string, 0, len(more)+32)
+	lines = append(lines,
 		fmt.Sprintf(`{"lockcost": 1, "version": %q, "build": %q, "schema": "shop"}`, version, build),
-		`{"variable": "innodb_buffer_pool_size", "value": "134217728"}`,
-	}
+		`{"variable": "innodb_buffer_pool_size", "value": "134217728"}`)
 
 	for name, columns := range map[string]int{"customers": 2, "orders": 6, "archive": 6, "settings": 2, "parted": 2, "arch": 2} {
 		rows, bytes := 9000000, 1<<30
@@ -90,10 +91,12 @@ func (p *production) expect(t *testing.T, facts string, cases []expected) {
 			t.Errorf("%s: %q stand still, want %q", test.migration, stopped, test.stopped)
 		}
 
-		text := answer.Reason + answer.Unmeasured
+		texts := append(make([]string, 0, len(answer.Notes)*2+2), answer.Reason, answer.Unmeasured)
 		for _, note := range answer.Notes {
-			text += note.Text + note.SQL
+			texts = append(texts, note.Text, note.SQL)
 		}
+
+		text := strings.Join(texts, " ")
 
 		if !strings.Contains(text, test.says) {
 			t.Errorf("%s: no %q in %q", test.migration, test.says, text)
@@ -101,7 +104,7 @@ func (p *production) expect(t *testing.T, facts string, cases []expected) {
 	}
 }
 
-const swap = "CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders;\nRENAME TABLE orders TO old, fresh TO orders;\n"
+const swap = "CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders;\nRENAME TABLE orders TO old, fresh TO orders;\n" //nolint:unqueryvet // as people write it
 
 func TestFollowsTheStateOfTheTables(t *testing.T) {
 	t.Parallel()
@@ -110,32 +113,32 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 	made := produce(t, mysqlImage)
 	facts := known(mysqlVersion, mysqlBuild)
 	cases := []expected{
-		{"CREATE TABLE copied AS SELECT * FROM orders", waits, "orders", "reads every row"},
+		{"CREATE TABLE copied AS SELECT * FROM orders", waits, ordersTable, "reads every row"},
 		{"CREATE TABLE copied (KEY (id)) AS (SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id)", unjudged, "", "an index"},
-		{"CREATE TABLE copied AS SELECT * FROM cheap", waits, "orders", ""},
+		{"CREATE TABLE copied AS SELECT * FROM cheap", waits, ordersTable, ""},
 		{"CREATE TABLE copied AS SELECT * FROM settings", moment, "", "at most about 40 rows"},
 		{"CREATE TABLE copied AS SELECT 1 AS a", free, "", ""},
 		{"CREATE TABLE copied AS SELECT * FROM orders;\nALTER TABLE copied ADD COLUMN x INT", free, "", ""},
-		{"CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders", waits, "orders", "reads every row of orders"},
-		{"INSERT INTO archive SELECT * FROM orders", waits, "orders", ""},
-		{"REPLACE INTO archive SELECT * FROM orders", waits, "orders", ""},
-		{"INSERT INTO settings SELECT id, code FROM orders", waits, "orders", ""},
-		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, "orders", ""},
-		{swap + "ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},
+		{"CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders", waits, ordersTable, "reads every row of orders"},
+		{"INSERT INTO archive SELECT * FROM orders", waits, ordersTable, ""},
+		{"REPLACE INTO archive SELECT * FROM orders", waits, ordersTable, ""},
+		{"INSERT INTO settings SELECT id, code FROM orders", waits, ordersTable, ""},
+		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, ""}, //nolint:unqueryvet // as people write it
+		{swap + "ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},          //nolint:unqueryvet // as people write it
 		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive", ""},
-		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, "orders", "not known"},
+		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, "not known"},
 		{"DROP TABLE archive;\nCREATE TABLE archive (id INT PRIMARY KEY);\nALTER TABLE archive ADD COLUMN x INT", moment, "", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch", waits, "arch parted", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch WITHOUT VALIDATION", moment, "", ""},
 		{"DELETE FROM customers WHERE id = 1", unjudged, "", "it also changes rows of orders"},
 		{"UPDATE customers SET name = 'x' WHERE id = 1", moment, "", ""},
 		{"UPDATE settings SET value = 'x' WHERE id = 1", unjudged, "", "it also changes rows of orders"},
-		{"UPDATE cheap SET total = 1", waits, "orders", ""},
+		{"UPDATE cheap SET total = 1", waits, ordersTable, ""},
 		{"UPDATE settings SET value = busy(1)", unjudged, "", "calls a function"},
 		{"DELETE FROM orders WHERE code = 5", unjudged, "", "made-up rows"},
-		{"UPDATE orders SET total = 1 WHERE id = 5 OR total = 7", waits, "orders", ""},
+		{"UPDATE orders SET total = 1 WHERE id = 5 OR total = 7", waits, ordersTable, ""},
 		{"DELETE FROM orders WHERE code = '5'", moment, "", "one row"},
-		{"INSERT INTO orders (nothing) VALUES (1)", "fails", "", "Unknown column"},
+		{"INSERT INTO orders (nothing) VALUES (1)", fails, "", "Unknown column"},
 		{"ALTER TABLE orders ADD INDEX by_vat (`vat%`)", online, "", ""},
 		{"DROP TABLE IF EXISTS never", free, "", "there is no such table"},
 		{"USE nowhere;\nALTER TABLE orders ADD COLUMN x INT", unjudged, "", "line 1 did not work"},
@@ -147,7 +150,7 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 
 	// The answer about a swap may not hang on the order in which a map is walked.
 	for range 4 {
-		if answer, code := made.judged(t, facts, swap+"ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL"); answer.Verdict != waits || code != 1 {
+		if answer, code := made.judged(t, facts, swap+"ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL"); answer.Verdict != waits || code != 1 { //nolint:unqueryvet // as people write it
 			t.Errorf("a swap: %s, exit %d", answer.Verdict, code)
 		}
 	}
@@ -176,7 +179,7 @@ func TestDoesNotTrustOldStatistics(t *testing.T) {
 
 	made.expect(t, stale, []expected{
 		{"ALTER TABLE orders ADD COLUMN x INT", moment, "", ""},
-		{"UPDATE orders SET total = 1", waits, "orders", ""},
+		{"UPDATE orders SET total = 1", waits, ordersTable, ""},
 	})
 }
 
@@ -191,7 +194,7 @@ func TestHasTheStateAndTheSettingsOfProduction(t *testing.T) {
 	made.expect(t, once, []expected{{add, moment, "", ""}, {add + ";\nALTER TABLE orders ADD COLUMN y INT", moment, "", ""}})
 
 	// What a session can have it gets, and what it cannot have is refused.
-	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "old_alter_table", "value": "ON"}`), []expected{{add, waits, "orders", ""}})
+	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "old_alter_table", "value": "ON"}`), []expected{{add, waits, ordersTable, ""}})
 	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "tx_isolation", "value": "READ-COMMITTED"}`),
 		[]expected{{"INSERT INTO archive SELECT * FROM orders", online, "", ""}})
 
@@ -220,7 +223,7 @@ func TestDoesNotWaitForItself(t *testing.T) {
 	made := produce(t, "mariadb:11.8.10", "--performance-schema=ON")
 	made.expect(t, known("11.8.10-MariaDB", "mariadb.org binary distribution"), []expected{
 		{"ALTER TABLE orders NOWAIT ADD COLUMN x INT", moment, "", ""},
-		{"SET SESSION lock_wait_timeout = 0;\nDROP INDEX by_customer ON archive", "fails", "", ""},
+		{"SET SESSION lock_wait_timeout = 0;\nDROP INDEX by_customer ON archive", fails, "", ""},
 		{"SET SESSION lock_wait_timeout = 0;\nDROP TABLE archive WAIT 1", moment, "", ""},
 		{"INSERT INTO archive (customer_id, total, code) SELECT customer_id, total, code FROM orders", waits, "archive orders", ""},
 	})
@@ -382,7 +385,7 @@ func TestEndsWithTheTerminal(t *testing.T) {
 	made := produce(t, mysqlImage)
 
 	_, code := made.slowly(t, func(command *exec.Cmd) {
-		check(t, exec.CommandContext(t.Context(), "kill", "-HUP", fmt.Sprint(command.Process.Pid)).Run())
+		check(t, exec.CommandContext(t.Context(), "kill", "-HUP", strconv.Itoa(command.Process.Pid)).Run())
 	})
 	if code != 129 {
 		t.Errorf("exit %d", code)

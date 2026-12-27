@@ -49,14 +49,15 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 		return reach, ctx.Err() //nolint:wrapcheck // the caller knows its own context
 	}
 
-	if _, err := l.mover.ExecContext(ctx, statement); err != nil {
+	_, err = l.mover.ExecContext(ctx, statement)
+	if err != nil {
 		reach.Refused = err
 
 		return reach, ctx.Err() //nolint:wrapcheck // the caller knows its own context
 	}
 
 	for _, table := range tables {
-		share, err := l.locked(ctx, table, len(tables) > 1)
+		share, err := l.locked(ctx, table)
 		if err != nil {
 			return reach, err
 		}
@@ -102,7 +103,7 @@ func (l *Lab) indexed(ctx context.Context, statement string) (bool, error) {
 }
 
 // locked returns the part of the rows that another session cannot lock.
-func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (float64, error) {
+func (l *Lab) locked(ctx context.Context, table sqltext.Name) (float64, error) {
 	var total, held float64
 
 	if err := l.pool.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table.String()).Scan(&total); err != nil {
@@ -135,11 +136,9 @@ func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (flo
 	}
 
 	// These versions only count the locks of all tables together.
-	if several {
-		free, err := l.untouched(ctx, table, indexes)
-		if err != nil || free {
-			return 0, err
-		}
+	free, err := l.untouched(ctx, table, indexes)
+	if err != nil || free {
+		return 0, err
 	}
 
 	return min(1, held/total), nil
@@ -191,7 +190,8 @@ func (l *Lab) untouched(ctx context.Context, table sqltext.Name, indexes []strin
 
 	defer session.Close() //nolint:errcheck // the session has nothing left to lose
 
-	if err := each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
+	err = each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1")
+	if err != nil {
 		return false, err
 	}
 

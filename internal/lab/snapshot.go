@@ -54,7 +54,7 @@ func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, er
 
 	snapshot := &Snapshot{}
 
-	if snapshot.views, err = l.views(ctx); err != nil {
+	if snapshot.views, err = l.Views(ctx); err != nil {
 		return nil, err
 	}
 
@@ -248,7 +248,8 @@ func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context
 	return each(ctx, l.admin, "USE "+sqltext.Quote(l.Schema))
 }
 
-func (l *Lab) views(ctx context.Context) (map[sqltext.Name]string, error) {
+// Views returns the query of each view.
+func (l *Lab) Views(ctx context.Context) (map[sqltext.Name]string, error) {
 	rows, err := l.pool.QueryContext(ctx, `SELECT table_schema, table_name, view_definition FROM information_schema.views`)
 	if err != nil {
 		return nil, fmt.Errorf("read the views: %w", err)
@@ -278,7 +279,7 @@ func (l *Lab) views(ctx context.Context) (map[sqltext.Name]string, error) {
 
 // show leaves exactly these views.
 func (l *Lab) show(ctx context.Context, views map[sqltext.Name]string) error {
-	now, err := l.views(ctx)
+	now, err := l.Views(ctx)
 	if err != nil {
 		return err
 	}

@@ -262,7 +262,9 @@ func (l *Lab) Fill(ctx context.Context, filling *Filling) (int64, error) {
 
 // Mirror gives a table the rows that another one has in one of its partitions, so that the two can be exchanged.
 func (l *Lab) Mirror(ctx context.Context, table, from sqltext.Name, partition string) (int64, error) {
-	result, err := l.admin.ExecContext(ctx, "INSERT INTO "+table.String()+" SELECT * FROM "+from.String()+" PARTITION ("+sqltext.Quote(partition)+")")
+	rows := "INSERT INTO " + table.String() + " " + everything(from) + " PARTITION (" + sqltext.Quote(partition) + ")" //nolint:gosec // all names are quoted
+
+	result, err := l.admin.ExecContext(ctx, rows)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s: %w", ErrRows, table, err)
 	}

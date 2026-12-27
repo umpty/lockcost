@@ -39,7 +39,7 @@ func (w *writing) all() []sqltext.Name { return slices.Concat(w.named, w.reached
 var errMadeUp = errors.New("the server refused it on made-up rows, which says nothing about those of production")
 
 // write answers for a change of rows, which keeps each row that it read locked until it commits.
-func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change) error {
+func (j *Judge) write(ctx context.Context, answer *Answer, change *sqltext.Change) error {
 	work, err := j.reaches(ctx, answer.Statement, change)
 	if err != nil {
 		return err
@@ -56,7 +56,12 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 		return nil
 	}
 
-	if err := j.spread(ctx, answer, work); err != nil {
+	err = j.spread(ctx, answer, work)
+	if err != nil {
+		if work.target != nil {
+			j.facts.Blur(*work.target)
+		}
+
 		return errors.Join(err, j.lab.Restore(ctx, work.kept, nil))
 	}
 
@@ -68,7 +73,7 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 }
 
 // reaches finds the tables that a write names and those behind them.
-func (j *Judge) reaches(ctx context.Context, statement sqltext.Statement, change sqltext.Change) (*writing, error) {
+func (j *Judge) reaches(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) (*writing, error) {
 	work := &writing{text: statement.Text, finds: statement.Finds(), shapes: map[sqltext.Name]*lab.Shape{}}
 
 	named, err := j.mentioned(ctx, work, statement)
@@ -142,7 +147,8 @@ func (j *Judge) follow(ctx context.Context, work *writing, name sqltext.Name, in
 		work.reached = append(work.reached, child)
 
 		// The server deletes or changes rows of the child, which can go on from there. It runs no triggers for that.
-		if err := j.follow(ctx, work, child, false, true, deletes); err != nil {
+		err = j.follow(ctx, work, child, false, true, deletes)
+		if err != nil {
 			return err
 		}
 	}
@@ -153,30 +159,41 @@ func (j *Judge) follow(ctx context.Context, work *writing, name sqltext.Name, in
 	}
 
 	for _, body := range bodies {
-		read, err := sqltext.One(body, 1, j.lab.Dialect)
-		if err != nil {
+		read, unread := sqltext.One(body, 1, j.lab.Dialect)
+		if unread != nil {
 			work.calls = true
 
 			continue
 		}
 
-		tables, err := j.mentioned(ctx, work, read)
+		err = j.pull(ctx, work, read)
 		if err != nil {
 			return err
 		}
+	}
 
-		i, u, d := read.Writes()
+	return nil
+}
 
-		for _, table := range tables {
-			if slices.Contains(work.all(), table) {
-				continue
-			}
+// pull adds the tables that the body of a trigger uses.
+func (j *Judge) pull(ctx context.Context, work *writing, body sqltext.Statement) error {
+	tables, err := j.mentioned(ctx, work, body)
+	if err != nil {
+		return err
+	}
 
-			work.reached = append(work.reached, table)
+	inserts, updates, deletes := body.Writes()
 
-			if err := j.follow(ctx, work, table, i, u, d); err != nil {
-				return err
-			}
+	for _, table := range tables {
+		if slices.Contains(work.all(), table) {
+			continue
+		}
+
+		work.reached = append(work.reached, table)
+
+		err = j.follow(ctx, work, table, inserts, updates, deletes)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -202,7 +219,7 @@ func (j *Judge) mentioned(ctx context.Context, work *writing, statement sqltext.
 
 	var found []sqltext.Name
 
-	texts, seen := []sqltext.Statement{statement}, map[sqltext.Name]bool{}
+	texts := []sqltext.Statement{statement}
 
 	for len(texts) > 0 {
 		text := texts[0]
@@ -215,25 +232,39 @@ func (j *Judge) mentioned(ctx context.Context, work *writing, statement sqltext.
 			}
 		}
 
-		for name, query := range views {
-			if seen[name] || !text.Mentions(name.Table) {
-				continue
-			}
-
-			seen[name] = true
-
-			read, err := sqltext.One(query, 1, j.lab.Dialect)
-			if err != nil {
-				return nil, fmt.Errorf("read the view %s: %w", name.Table, err)
-			}
-
-			texts = append(texts, read)
+		inner, err := j.unfold(text, views)
+		if err != nil {
+			return nil, err
 		}
+
+		texts = append(texts, inner...)
 	}
 
-	slices.SortFunc(found, func(a, b sqltext.Name) int { return strings.Compare(a.Schema+"."+a.Table, b.Schema+"."+b.Table) })
+	slices.SortFunc(found, func(a, b sqltext.Name) int { return strings.Compare(a.String(), b.String()) })
 
 	return found, nil
+}
+
+// unfold returns the queries of the views that a statement names, and takes them out so that each comes once.
+func (j *Judge) unfold(text sqltext.Statement, views map[sqltext.Name]string) ([]sqltext.Statement, error) {
+	var inner []sqltext.Statement
+
+	for name, query := range views {
+		if !text.Mentions(name.Table) {
+			continue
+		}
+
+		delete(views, name)
+
+		read, err := sqltext.One(query, 1, j.lab.Dialect)
+		if err != nil {
+			return nil, fmt.Errorf("read the view %s: %w", name.Table, err)
+		}
+
+		inner = append(inner, read)
+	}
+
+	return inner, nil
 }
 
 // sample gives every table some rows. One that the migration made has none in production either.
@@ -278,10 +309,7 @@ func (j *Judge) spread(ctx context.Context, answer *Answer, work *writing) error
 	}
 
 	if reach.Refused != nil {
-		answer.Verdict = Unjudged
-		answer.Reason = answer.Statement.Hide(fmt.Sprintf("%v: %v", errMadeUp, reach.Refused))
-
-		return nil
+		return fmt.Errorf("%w: %w", errMadeUp, reach.Refused)
 	}
 
 	swept := j.swept(reach)
@@ -309,8 +337,7 @@ func (j *Judge) conclude(answer *Answer, work *writing, reach lab.Reach, swept [
 
 	switch {
 	case work.calls:
-		answer.Verdict = Unjudged
-		answer.Reason = "it calls a function or a trigger that calls one, and that can change any table"
+		answer.Verdict, answer.Reason = Unjudged, errCalls.Error()
 	case len(j.live(work.all())) == 0:
 		answer.Verdict = Free
 	case small:
@@ -327,19 +354,38 @@ func (j *Judge) conclude(answer *Answer, work *writing, reach lab.Reach, swept [
 		answer.Verdict = Unjudged
 		answer.Reason = "it also changes rows of " + strings.Join(beyond, " and ") +
 			", by a foreign key, a trigger or a view, and how many there are in production is not known"
-	case len(swept) == 0 && len(work.named) == 1 && work.shapes[work.named[0]].Single(work.finds):
+	case len(swept) == 0:
+		narrow(answer, work, &reach)
+	default:
+		depends(answer)
+	}
+}
+
+// narrow answers for a write that locked few of the made-up rows.
+func narrow(answer *Answer, work *writing, reach *lab.Reach) {
+	if len(work.named) == 1 && work.shapes[work.named[0]].Single(work.finds) {
 		answer.Verdict = Moment
 		answer.Notes = append(answer.Notes, Note{Code: "one", Text: "finds one row by a unique key"})
-	case len(swept) == 0 && !reach.Indexed && work.target != nil:
-		answer.Verdict = Online
-		answer.Unmeasured = "because it is not known how many rows it copies in production"
-	default:
-		answer.Verdict = Unjudged
-		answer.Reason = "an index can find its rows, and how many there are in production is not known"
-		answer.Notes = append(answer.Notes, Note{
-			Code: "explain", Text: "put EXPLAIN in front of it and run that in production: it tells how many, and changes nothing",
-		})
+
+		return
 	}
+
+	if reach.Indexed || work.target == nil {
+		depends(answer)
+
+		return
+	}
+
+	answer.Verdict = Online
+	answer.Unmeasured = "because it is not known how many rows it copies in production"
+}
+
+func depends(answer *Answer) {
+	answer.Verdict = Unjudged
+	answer.Reason = "an index can find its rows, and how many there are in production is not known"
+	answer.Notes = append(answer.Notes, Note{
+		Code: "explain", Text: "put EXPLAIN in front of it and run that in production: it tells how many, and changes nothing",
+	})
 }
 
 // swept lists the tables in use of which a write locked most rows.
@@ -386,8 +432,8 @@ func (j *Judge) small(tables []sqltext.Name) (small bool, most int64) {
 
 // copies answers for a new table that is filled from others. Those are read with a lock on each row, like for INSERT ... SELECT.
 func (j *Judge) copies(ctx context.Context, answer *Answer, about *subject) error {
-	query, can := answer.Statement.Query()
-	if !can {
+	query, found := answer.Statement.Query()
+	if !found {
 		return errQuery
 	}
 

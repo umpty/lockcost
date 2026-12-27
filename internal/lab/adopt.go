@@ -10,6 +10,8 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
+const isolation = "transaction_isolation"
+
 // Adopt gives the session that migrates the settings of production, and returns those that decide about locks and
 // could not be had. It asks the server what is in force instead of trusting that a setting was taken.
 func (l *Lab) Adopt(ctx context.Context, settings map[string]string) ([]string, error) {
@@ -17,7 +19,7 @@ func (l *Lab) Adopt(ctx context.Context, settings map[string]string) ([]string, 
 	decide := []string{
 		"alter_algorithm", "explicit_defaults_for_timestamp", "foreign_key_checks", "innodb_autoinc_lock_mode", "innodb_default_row_format",
 		"innodb_file_per_table", "innodb_instant_alter_column_allowed", "innodb_page_size", "innodb_strict_mode",
-		"lower_case_table_names", "old_alter_table", "old_mode", "sql_mode", "transaction_isolation",
+		"lower_case_table_names", "old_alter_table", "old_mode", "sql_mode", isolation,
 	}
 
 	var different []string
@@ -28,18 +30,18 @@ func (l *Lab) Adopt(ctx context.Context, settings map[string]string) ([]string, 
 			continue
 		}
 
-		set := "SET SESSION " + name + " = '" + strings.ReplaceAll(wanted, "'", "''") + "'"
-		if name == "transaction_isolation" {
+		set := fmt.Sprintf("SET SESSION %s = '%s'", name, strings.ReplaceAll(wanted, "'", "''"))
+		if name == isolation {
 			set = "SET SESSION TRANSACTION ISOLATION LEVEL " + strings.ReplaceAll(wanted, "-", " ")
 		}
 
 		// Many can only be set at the start of a server. What counts is what is in force afterwards.
-		_, refused := l.mover.ExecContext(ctx, set)
+		_, _ = l.mover.ExecContext(ctx, set) //nolint:errcheck // see above
 
 		var got string
 
 		err := l.mover.QueryRowContext(ctx, "SELECT @@"+name).Scan(&got)
-		if err != nil && name == "transaction_isolation" {
+		if err != nil && name == isolation {
 			err = l.mover.QueryRowContext(ctx, "SELECT @@tx_isolation").Scan(&got)
 		}
 
@@ -50,8 +52,6 @@ func (l *Lab) Adopt(ctx context.Context, settings map[string]string) ([]string, 
 		if err != nil || !sameSetting(got, wanted) {
 			different = append(different, fmt.Sprintf("%s is %s there and %s here", name, orNothing(wanted), orNothing(got)))
 		}
-
-		_ = refused //nolint:errcheck // see above
 	}
 
 	return different, nil
@@ -102,9 +102,6 @@ func (l *Lab) GivesNumbersAlone(ctx context.Context, table sqltext.Name) (bool, 
 	return len(counting) > 0, err
 }
 
-// Views returns the query of each view.
-func (l *Lab) Views(ctx context.Context) (map[sqltext.Name]string, error) { return l.views(ctx) }
-
 // Routines lists the functions and procedures, which can change any table.
 func (l *Lab) Routines(ctx context.Context) ([]string, error) {
 	var found []string
@@ -126,14 +123,10 @@ func (l *Lab) Routines(ctx context.Context) ([]string, error) {
 func (l *Lab) Routine(ctx context.Context, statement sqltext.Statement) error {
 	word, name, drops := statement.Dropped()
 	if !drops {
-		_, err := l.move(ctx, statement.Text)
-
-		return err
+		return l.move(ctx, statement.Text)
 	}
 
-	_, err := l.move(ctx, "DROP "+word+" IF EXISTS "+l.Full(name).String())
-
-	return err
+	return l.move(ctx, "DROP "+word+" IF EXISTS "+l.Full(name).String())
 }
 
 // Follows lists the tables in which the server changes rows by itself when rows of this one change.
@@ -153,12 +146,7 @@ func (l *Lab) Triggers(ctx context.Context, table sqltext.Name, inserts, updates
 
 // Try runs a write without rows to work on and takes it back. It returns what the server refused.
 func (l *Lab) Try(ctx context.Context, statement string) (refused, err error) {
-	read, err := sqltext.One(statement, 1, l.Dialect)
-	if err != nil {
-		return err, nil
-	}
-
-	if err := l.allowed(ctx, read); err != nil {
+	if _, err := l.permit(ctx, statement); err != nil {
 		return nil, err
 	}
 
@@ -168,6 +156,7 @@ func (l *Lab) Try(ctx context.Context, statement string) (refused, err error) {
 
 	_, refused = l.mover.ExecContext(ctx, statement)
 
+	//nolint:wrapcheck // the caller reads the number of the error
 	return refused, errors.Join(ctx.Err(), each(context.WithoutCancel(ctx), l.mover, "ROLLBACK"))
 }
 
@@ -183,7 +172,5 @@ func (l *Lab) Copy(ctx context.Context, query string) error {
 		return err
 	}
 
-	_, err := l.move(ctx, "CREATE TABLE "+copied.String()+" AS "+query)
-
-	return err
+	return l.move(ctx, "CREATE TABLE "+copied.String()+" AS "+query)
 }

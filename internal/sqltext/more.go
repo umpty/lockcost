@@ -87,16 +87,27 @@ func (s Statement) waits() [][2]int {
 			continue
 		}
 
-		if reader.peek(0).is("NOWAIT") {
-			found = append(found, [2]int{reader.at, reader.at})
-		}
-
-		if reader.peek(0).is("WAIT") && reader.peek(1).constant() {
-			found = append(found, [2]int{reader.at, reader.at + 1})
+		if length := reader.limit(); length > 0 {
+			found = append(found, [2]int{reader.at, reader.at + length - 1})
 		}
 	}
 
 	return found
+}
+
+// limit returns how many tokens a limit on waiting has here, or 0.
+func (r *cursor) limit() int {
+	const alone, counted = 1, 2
+
+	if r.peek(0).is("NOWAIT") {
+		return alone
+	}
+
+	if r.peek(0).is("WAIT") && r.peek(1).constant() {
+		return counted
+	}
+
+	return 0
 }
 
 // RenamedColumns returns the old name of each column that an ALTER TABLE renames, by its new name in small letters.
@@ -112,25 +123,29 @@ func (s Statement) RenamedColumns() map[string]string {
 			continue
 		}
 
-		rename := reader.peek(0).is("RENAME") && reader.peek(1).is("COLUMN")
-		if !rename && !reader.peek(0).is("CHANGE") {
-			continue
-		}
-
-		reader.at++
-		reader.take("COLUMN")
-		reader.ifExists()
-
-		from := reader.peek(0)
-		reader.at++
-		reader.take("TO")
-
-		if to := reader.peek(0); (to.kind == word || to.kind == name) && !strings.EqualFold(from.value, to.value) {
-			renamed[strings.ToLower(to.value)] = from.value
+		if from, to := reader.renamed(); !strings.EqualFold(from, to) {
+			renamed[strings.ToLower(to)] = from
 		}
 	}
 
 	return renamed
+}
+
+// renamed reads the two names of a column that gets another one here, or nothing.
+func (r *cursor) renamed() (from, to string) {
+	if !r.peek(0).is("CHANGE") && (!r.peek(0).is("RENAME") || !r.peek(1).is("COLUMN")) {
+		return "", ""
+	}
+
+	r.at++
+	r.take("COLUMN")
+	r.ifExists()
+
+	from = r.peek(0).value
+	r.at++
+	r.take("TO")
+
+	return from, r.peek(0).value
 }
 
 // Writes tells what a statement does to rows. It says rather too much than too little.

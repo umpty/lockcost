@@ -2,6 +2,7 @@ package judge
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,5 +167,72 @@ func TestSmallTablesAreMeasuredAsTheyAre(t *testing.T) {
 		if got := judging(known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
 			t.Errorf("%d rows are measured with %d, want %d", rows, got, want)
 		}
+	}
+}
+
+func TestCountsWhatTheDiskHasToDo(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+	known := &facts.Facts{
+		Schema: shop, Settings: map[string]string{"innodb_buffer_pool_size": "1073741824"},
+		Tables: map[string]facts.Table{orders: {Rows: 4000, Data: 3000 << 20, Indexes: 1000 << 20}},
+	}
+
+	// The runs took no time at all, so what is left is reading 3000 MB in pages of 16 KB, 3000 a second, and writing:
+	// three times 4000 MB for a copy, and at most what fits in the memory of production for the rest, at 125 MB a second.
+	for name, test := range map[string]struct {
+		answer Answer
+		want   time.Duration
+	}{
+		"a copy":   {Answer{Verdict: WritesWait, Algorithm: byCopy, Rewrites: true}, 160 * time.Second},
+		"an index": {Answer{Verdict: Online, Algorithm: inplace}, 72192 * time.Millisecond},
+	} {
+		judging(known).estimate(&test.answer, about, took(1, 1, 0, 0))
+
+		if got := test.answer.Time; got == nil || (got.High-test.want).Abs() > 10*time.Millisecond {
+			t.Errorf("%s: %+v, want %v", name, got, test.want)
+		}
+	}
+}
+
+func TestWarnsForReplicas(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		known *facts.Facts
+		want  bool
+	}{
+		"not asked":    {nil, true},
+		"no replica":   {&facts.Facts{Settings: map[string]string{"log_bin": "OFF"}}, false},
+		"a log":        {&facts.Facts{Settings: map[string]string{"log_bin": "ON"}}, true},
+		"one connects": {&facts.Facts{Replicas: 1}, true},
+	} {
+		answer := &Answer{Verdict: Online}
+		judging(test.known).note(answer, &subject{})
+
+		if got := slices.ContainsFunc(answer.Notes, func(n Note) bool { return n.Code == "replicas" }); got != test.want {
+			t.Errorf("%s: %+v", name, answer.Notes)
+		}
+	}
+}
+
+func TestDoesNotUseOldStatistics(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: 0, Data: 16384, File: 1 << 30}}}
+	answer := &Answer{Verdict: WritesWait, Algorithm: byCopy, Rewrites: true}
+
+	judging(known).estimate(answer, about, took(time.Second, time.Second, 0, 0))
+
+	if answer.Time != nil || !answer.Finding(time.Hour) || !strings.Contains(answer.Unmeasured, "ANALYZE TABLE") {
+		t.Errorf("%+v", answer)
+	}
+
+	if small, _ := judging(known).small([]sqltext.Name{name}); small {
+		t.Error("a table with old statistics counts as small")
 	}
 }

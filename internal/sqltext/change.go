@@ -65,7 +65,7 @@ func (s Statement) Read() Change {
 	return change
 }
 
-func (c Change) needsTarget() bool {
+func (c *Change) needsTarget() bool {
 	return !slices.Contains([]Kind{Session, Transaction, Read, Write}, c.Kind)
 }
 

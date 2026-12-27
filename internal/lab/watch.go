@@ -135,13 +135,16 @@ func (l *Lab) permit(ctx context.Context, statement string) (sqltext.Statement, 
 	return read, nil
 }
 
-func (l *Lab) move(ctx context.Context, statement string) (int64, error) {
+// move runs a statement of which only the effect matters.
+func (l *Lab) move(ctx context.Context, statement string) error {
 	read, err := l.permit(ctx, statement)
 	if err != nil {
-		return 0, err
+		return err
 	}
 
-	return l.carry(ctx, read)
+	_, err = l.carry(ctx, read)
+
+	return err
 }
 
 // carry runs a statement in the session that migrates and returns how many rows went through the server.

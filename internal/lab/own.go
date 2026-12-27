@@ -89,9 +89,11 @@ func (s *Server) alone(ctx context.Context) error {
 	}
 
 	if slices.Contains(others, helperSchema) {
-		if err := s.left(ctx); err != nil {
-			return err
-		}
+		err = s.left(ctx)
+	}
+
+	if err != nil {
+		return err
 	}
 
 	if len(others) > 0 {
@@ -102,7 +104,11 @@ func (s *Server) alone(ctx context.Context) error {
 		return nil
 	}
 
-	// A user without rights on a database does not see it. InnoDB lists the tables of all.
+	return errors.Join(s.unseen(ctx), s.unfollowed(ctx))
+}
+
+// unseen refuses a server with databases that the user has no rights on. InnoDB lists the tables of all.
+func (s *Server) unseen(ctx context.Context) error {
 	inside, err := (&Lab{Server: s}).inside(ctx)
 	if err != nil {
 		return err
@@ -114,7 +120,7 @@ func (s *Server) alone(ctx context.Context) error {
 		}
 	}
 
-	return s.unfollowed(ctx)
+	return nil
 }
 
 // schemata lists the databases that do not belong to the server itself.
@@ -186,7 +192,7 @@ func (s *Server) settings() string {
 
 // claim makes the database that says that a run is going on. Making it is what only one can do.
 func (s *Server) claim(ctx context.Context) error {
-	if _, err := s.pool.ExecContext(ctx, "CREATE DATABASE "+helperSchema); err != nil {
+	if _, err := s.pool.ExecContext(ctx, "CREATE DATABASE "+sqltext.Quote(helperSchema)); err != nil {
 		return taken(helperSchema, err)
 	}
 
@@ -202,7 +208,7 @@ func (s *Server) claim(ctx context.Context) error {
 	s.keeper = session
 
 	var got int
-	if err := session.QueryRowContext(ctx, "SELECT GET_LOCK('"+claimLock+"', 0)").Scan(&got); err != nil || got != 1 {
+	if err := session.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", claimLock).Scan(&got); err != nil || got != 1 {
 		return errors.Join(ErrBusy, err)
 	}
 
@@ -223,7 +229,7 @@ func (s *Server) create(ctx context.Context, schema string) error {
 		return fmt.Errorf("note the database %s: %w", schema, err)
 	}
 
-	made := "CREATE DATABASE " + sqltext.Quote(schema)
+	made := "CREATE DATABASE " + sqltext.Quote(schema) //nolint:gosec // the name is quoted, and the rest are plain words
 	if plainWord.MatchString(s.charset) && plainWord.MatchString(s.collation) {
 		made += " CHARACTER SET " + s.charset + " COLLATE " + s.collation
 	}

@@ -61,7 +61,7 @@ The questions need a user with `SELECT` and `PROCESS`. They change nothing, wait
 lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
 ```
 
-`--server mysql://user@host:port` uses an empty server of yours instead of Docker, with the password in `LOCKCOST_PASSWORD`. `lockcost check --help` describes every option.
+`--server mysql://user@host:port` uses an empty server of yours instead of Docker, with the password in `LOCKCOST_PASSWORD`. It refuses a server that holds databases, has replicas or belongs to a cluster. It only removes the databases that it made itself, and when somebody else starts to use them it stops and leaves them. A run that is killed cannot clean up: the next one says what is left and how to remove it. `lockcost check --help` describes every option.
 
 ### In a script
 
@@ -83,7 +83,9 @@ lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
 
 ### What to know
 
+- Sizes come from the statistics of the server, `table_rows` and `data_length`, which it does not renew all the time. The questions also ask how large the files are. When the two do not fit, no time is given, a lock counts as longer than the limit, and the answer says to run `ANALYZE TABLE` and to ask again. Smaller errors are not noticed and end up in the time.
 - The time is an estimate. The low end is the speed of your machine, the high end that of a common cloud volume, 3,000 operations and 125 MB a second, with a table that is not in memory. Other work on production makes it longer.
+- Each statement is judged on the tables as the ones before it leave them. When one could not be carried out, those behind it about the same table are not judged either.
 - It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
 - Its answers are compared with what a server really does on MySQL 5.7, 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4 and MariaDB 10.5, 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
 - It does not judge Galera clusters and engines other than InnoDB. Aurora changes tables in its own way and needs an empty Aurora server with `--server`.

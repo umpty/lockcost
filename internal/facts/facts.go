@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,12 +124,7 @@ func Read(source io.Reader) (*Facts, error) {
 	lines := bufio.NewScanner(source)
 	lines.Buffer(nil, longestLine)
 
-	var (
-		inside   []*answer
-		spaces   []*answer
-		ended    bool
-		hasStart bool
-	)
+	var heard heard
 
 	for number := 1; lines.Scan(); number++ {
 		line := bytes.TrimSpace(lines.Bytes())
@@ -137,17 +133,11 @@ func Read(source io.Reader) (*Facts, error) {
 		}
 
 		read, err := parse(line)
-		if err != nil || !hasStart && read.Lockcost != 1 {
+		if err != nil || !heard.start && read.Lockcost != 1 {
 			return nil, fmt.Errorf("line %d: %w", number, ErrFormat)
 		}
 
-		hasStart, ended = true, read.End == 1
-
-		if read.Inside != "" {
-			inside = append(inside, &read)
-		} else if read.Space != "" {
-			spaces = append(spaces, &read)
-		} else if err := facts.take(&read); err != nil {
+		if err := heard.take(facts, &read); err != nil {
 			return nil, err
 		}
 	}
@@ -156,11 +146,34 @@ func Read(source io.Reader) (*Facts, error) {
 		return nil, fmt.Errorf("read the facts: %w", err)
 	}
 
-	if err := facts.finish(inside, spaces, hasStart, ended); err != nil {
+	if err := facts.finish(&heard); err != nil {
 		return nil, err
 	}
 
 	return facts, nil
+}
+
+// heard is what InnoDB says about its files, which belongs to the tables once all are known.
+type heard struct {
+	inside []*answer
+	spaces []*answer
+	start  bool
+	end    bool
+}
+
+func (h *heard) take(facts *Facts, read *answer) error {
+	h.start, h.end = true, read.End == 1
+
+	switch {
+	case read.Inside != "":
+		h.inside = append(h.inside, read)
+	case read.Space != "":
+		h.spaces = append(h.spaces, read)
+	default:
+		return facts.take(read)
+	}
+
+	return nil
 }
 
 // parse also takes a line in which the client doubled the backslashes.
@@ -183,15 +196,13 @@ func (f *Facts) take(read *answer) error {
 		}
 
 		f.Version, f.Build, f.Schema = read.Version, read.Build, *read.Schema
-	case read.Variable == "tx_isolation":
-		f.Settings["transaction_isolation"] = read.Value
 	case read.Variable != "":
-		f.Settings[read.Variable] = read.Value
-	case read.Table != "":
-		if read.Type != "VIEW" {
-			f.Tables[read.Table] = Table{
-				Rows: int64(read.Rows), Data: int64(read.Data), Indexes: int64(read.Indexes), Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format}, Free: int64(read.Free),
-			}
+		// Older servers have the old name for it.
+		f.Settings[strings.Replace(read.Variable, "tx_isolation", "transaction_isolation", 1)] = read.Value
+	case read.Table != "" && read.Type != "VIEW":
+		f.Tables[read.Table] = Table{
+			Rows: int64(read.Rows), Data: int64(read.Data), Indexes: int64(read.Indexes), Free: int64(read.Free),
+			Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format},
 		}
 	case read.Stored != "":
 		if table, known := f.Tables[read.Stored]; known {
@@ -207,59 +218,54 @@ func (f *Facts) take(read *answer) error {
 	return nil
 }
 
-func (f *Facts) finish(inside, spaces []*answer, hasStart, ended bool) error {
+func (f *Facts) finish(heard *heard) error {
 	switch {
-	case !hasStart:
+	case !heard.start:
 		return ErrFormat
 	case f.on("innodb_stats_on_metadata"):
 		return ErrStats
-	case !ended:
+	case !heard.end:
 		return ErrCut
 	}
 
-	files := map[string]int64{}
-	for _, found := range spaces {
-		files[table(found.Space)] += int64(found.Size)
+	files, inside := map[string][]*answer{}, map[string][]*answer{}
+
+	for _, found := range heard.spaces {
+		files[table(found.Space)] = append(files[table(found.Space)], found)
 	}
 
-	plain := map[string][]*answer{}
-
-	for _, found := range inside {
-		plain[table(found.Inside)] = append(plain[table(found.Inside)], found)
+	for _, found := range heard.inside {
+		inside[table(found.Inside)] = append(inside[table(found.Inside)], found)
 	}
 
 	for name, known := range f.Tables {
-		candidates := plain[f.Schema+"/"+name]
-		if len(candidates) == 0 {
-			candidates = inside
+		full := sqltext.Name{Schema: f.Schema, Table: name}
+
+		for _, found := range belonging(full, inside, heard.inside) {
+			known.Hidden.Versions = max(known.Hidden.Versions, int(found.Versions))
+			known.Hidden.DocumentID = known.Hidden.DocumentID || int(found.Columns) > known.Hidden.Stored+lab.SystemColumns
 		}
 
-		pattern := sqltext.Name{Schema: f.Schema, Table: name}.FileName()
-
-		for _, found := range candidates {
-			if pattern.MatchString(found.Inside) {
-				known.Hidden.Versions = max(known.Hidden.Versions, int(found.Versions))
-				known.Hidden.DocumentID = known.Hidden.DocumentID || int(found.Columns) > known.Hidden.Stored+lab.SystemColumns
-			}
-		}
-
-		if size, direct := files[f.Schema+"/"+name]; direct {
-			known.File = size
-			f.Tables[name] = known
-
-			continue
-		}
-
-		for file, size := range files {
-			if pattern.MatchString(file) {
-				known.File += size
-			}
+		for _, found := range belonging(full, files, heard.spaces) {
+			known.File += int64(found.Size)
 		}
 
 		f.Tables[name] = known
 	}
 
 	return nil
+}
+
+// belonging returns what InnoDB says about a table. Most have a file with their own name, and only the others are
+// compared with every name there is.
+func belonging(name sqltext.Name, plain map[string][]*answer, all []*answer) []*answer {
+	if found := plain[name.Schema+"/"+name.Table]; len(found) > 0 {
+		return found
+	}
+
+	pattern := name.FileName()
+
+	return slices.DeleteFunc(slices.Clone(all), func(found *answer) bool { return !pattern.MatchString(found.Inside + found.Space) })
 }
 
 // table returns the file name of a table without that of its partition.
@@ -284,9 +290,9 @@ func (f *Facts) Table(name sqltext.Name) (Table, bool) {
 	return found, known
 }
 
-func (f *Facts) set(name sqltext.Name, table Table) {
+func (f *Facts) set(name sqltext.Name, table *Table) {
 	if f != nil && name.Schema == f.Schema {
-		f.Tables[name.Table] = table
+		f.Tables[name.Table] = *table
 	}
 }
 
@@ -304,14 +310,14 @@ func (f *Facts) Rename(from, to sqltext.Name) {
 	f.Forget(to)
 
 	if known {
-		f.set(to, table)
+		f.set(to, &table)
 	}
 }
 
 // Empty is for a table that was just made, or that lost its rows.
 func (f *Facts) Empty(name sqltext.Name) {
 	table, _ := f.Table(name)
-	f.set(name, Table{Engine: table.Engine, Hidden: table.Hidden})
+	f.set(name, &Table{Engine: table.Engine, Hidden: table.Hidden})
 }
 
 // Bare reports whether the table is only known to be there, without a row.
@@ -325,7 +331,7 @@ func (f *Facts) Bare(name sqltext.Name) bool {
 func (f *Facts) Blur(name sqltext.Name) {
 	table, _ := f.Table(name)
 	table.Unknown = true
-	f.set(name, table)
+	f.set(name, &table)
 }
 
 // Grow is for a table that got the rows of others. It counts all of them, because a condition can let all pass.
@@ -347,7 +353,7 @@ func (f *Facts) Grow(name sqltext.Name, from []sqltext.Name) {
 	}
 
 	table.File, table.Free = 0, 0
-	f.set(name, table)
+	f.set(name, &table)
 }
 
 // Logged says that the server writes what replicas follow.

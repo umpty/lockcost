@@ -29,6 +29,8 @@ const (
 	moment       = "moment"
 	free         = "free"
 	unjudged     = "not judged"
+	fails        = "fails"
+	ordersTable  = "orders"
 	password     = "LOCKCOST_PASSWORD=lab"
 	setting      = "--env"
 	useShop      = "USE shop"
@@ -53,10 +55,10 @@ func facts(version, build string, internal int) string {
 {"variable": "log_bin", "value": "ON"}
 {"variable": "sql_mode", "value": "STRICT_TRANS_TABLES"}
 {"table": "customers", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 900, "data": 65536, "indexes": 0}
-{"table": "orders", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 9000000, "data": 1610612736, "indexes": 268435456}
+{"table": ordersTable, "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 9000000, "data": 1610612736, "indexes": 268435456}
 {"table": "posts", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 50000, "data": 5242880, "indexes": 0}
 {"stored": "customers", "columns": 2}
-{"stored": "orders", "columns": 10}
+{"stored": ordersTable, "columns": 10}
 {"stored": "posts", "columns": 2}
 {"inside": "shop/customers", "columns": 5, "versions": 0}
 {"inside": "shop/orders", "columns": 13, "versions": 0}
@@ -137,7 +139,7 @@ func TestJudgesAMigration(t *testing.T) {
 				verdicts = append(verdicts, document.Statements[i].Verdict)
 			}
 
-			want := []string{free, moment, test.large, online, test.posts, online, free, free, waits, moment, "fails", unjudged, moment, moment}
+			want := []string{free, moment, test.large, online, test.posts, online, free, free, waits, moment, fails, unjudged, moment, moment}
 			if !slices.Equal(verdicts, want) {
 				t.Fatalf("got  %q\nwant %q", verdicts, want)
 			}
@@ -159,7 +161,7 @@ func TestJudgesAMigration(t *testing.T) {
 func largeCopy(t *testing.T, answer *answered) {
 	t.Helper()
 
-	if !slices.Equal(answer.Stopped, []string{"orders"}) || !answer.Finding || answer.Guard != "" {
+	if !slices.Equal(answer.Stopped, []string{ordersTable}) || !answer.Finding || answer.Guard != "" {
 		t.Errorf("a large copy = %+v", answer)
 	}
 

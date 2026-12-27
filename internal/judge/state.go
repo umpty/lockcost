@@ -69,27 +69,33 @@ func (j *Judge) doubted(statement sqltext.Statement) error {
 		return fmt.Errorf("%w: line %d did not work, so it is not known which database this is about", errBefore, j.lost.Line)
 	}
 
-	names := slices.Concat(change.Targets, change.Others)
-
 	for _, doubt := range j.doubts {
-		for _, name := range names {
-			if doubt.Mentions(name.Table) {
-				return fmt.Errorf("%w: line %d is also about %s and was not carried out here", errBefore, doubt.Line, name.Table)
-			}
-		}
-
-		if change.Kind != sqltext.Write && change.Kind != sqltext.CreateTable {
-			continue
-		}
-
-		for _, named := range doubt.Creates() {
-			if statement.Mentions(named) {
-				return fmt.Errorf("%w: line %d is also about %s and was not carried out here", errBefore, doubt.Line, named)
-			}
+		if name, shared := shares(doubt, statement, &change); shared {
+			return fmt.Errorf("%w: line %d is also about %s and was not carried out here", errBefore, doubt.Line, name)
 		}
 	}
 
 	return nil
+}
+
+// shares looks for a table that both statements are about.
+func shares(doubt, statement sqltext.Statement, change *sqltext.Change) (string, bool) {
+	for _, name := range slices.Concat(change.Targets, change.Others) {
+		if doubt.Mentions(name.Table) {
+			return name.Table, true
+		}
+	}
+
+	if change.Kind != sqltext.Write && change.Kind != sqltext.CreateTable {
+		return "", false
+	}
+
+	made := doubt.Creates()
+	if at := slices.IndexFunc(made, statement.Mentions); at >= 0 {
+		return made[at], true
+	}
+
+	return "", false
 }
 
 var errBefore = errors.New("an earlier statement decides this")

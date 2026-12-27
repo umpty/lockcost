@@ -22,7 +22,7 @@ type Judge struct {
 
 // New returns a judge. The facts are nil when production was not asked.
 func New(laboratory *lab.Lab, known *facts.Facts) *Judge {
-	return &Judge{lab: laboratory, facts: known, state: state{inserts: map[string]Answer{}}}
+	return &Judge{lab: laboratory, facts: known, inserts: map[string]Answer{}}
 }
 
 // Statement answers for the next statement and then carries it out on the scratch server.
@@ -65,29 +65,37 @@ func (j *Judge) answer(ctx context.Context, answer *Answer) error {
 		return err
 	}
 
-	switch change.Kind { //nolint:exhaustive // all others change a table
+	switch change.Kind { //nolint:exhaustive // all others are about one table after the other
 	case sqltext.Unknown:
 		if statement.Alters() {
 			j.doubts = append(j.doubts, statement)
 		}
 
 		return errKind
+	case sqltext.Insert:
+		return j.insert(ctx, answer, &change)
+	case sqltext.Write:
+		return j.write(ctx, answer, &change)
+	case sqltext.Session, sqltext.Use, sqltext.Read, sqltext.Transaction, sqltext.Routine:
+		return j.aside(ctx, statement, &change)
+	default:
+		return j.change(ctx, answer, &change)
+	}
+}
+
+// aside carries out what touches no table but can matter for the statements behind it.
+func (j *Judge) aside(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) error {
+	switch change.Kind { //nolint:exhaustive // a query and a transaction leave nothing behind
 	case sqltext.Session:
 		return j.lab.Session(ctx, statement.Text) //nolint:wrapcheck // the server says it
 	case sqltext.Use:
 		return j.use(ctx, statement, change.Targets[0].Table)
-	case sqltext.Read, sqltext.Transaction:
-		return nil
 	case sqltext.Routine:
 		clear(j.inserts)
 
 		return j.lab.Routine(ctx, statement) //nolint:wrapcheck // the server says it
-	case sqltext.Insert:
-		return j.insert(ctx, answer, change)
-	case sqltext.Write:
-		return j.write(ctx, answer, change)
 	default:
-		return j.change(ctx, answer, change)
+		return nil
 	}
 }
 
@@ -110,7 +118,7 @@ func (j *Judge) use(ctx context.Context, statement sqltext.Statement, schema str
 }
 
 // insert answers for rows that are written out in the statement. Only a trigger can make more of them.
-func (j *Judge) insert(ctx context.Context, answer *Answer, change sqltext.Change) error {
+func (j *Judge) insert(ctx context.Context, answer *Answer, change *sqltext.Change) error {
 	if known, seen := j.inserts[answer.Statement.Prefix()]; seen {
 		known.Statement = answer.Statement
 		*answer = known
@@ -128,17 +136,18 @@ func (j *Judge) insert(ctx context.Context, answer *Answer, change sqltext.Chang
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
-	switch beyond := j.large(work.reached); {
 	// What depends on the rows of production is not seen on tables without any.
-	case refused != nil && lab.Certain(refused):
+	if refused != nil && lab.Certain(refused) {
 		answer.Verdict, answer.Reason = Fails, answer.Statement.Hide(refused.Error())
 
 		return nil
-	case work.calls:
-		return errCalls
-	case len(beyond) > 0:
-		return fmt.Errorf("%w: a trigger also uses %s", errReach, strings.Join(beyond, " and "))
-	case len(j.live(work.named)) > 0:
+	}
+
+	if err := j.alone(work); err != nil {
+		return err
+	}
+
+	if len(j.live(work.named)) > 0 {
 		answer.Verdict = Moment
 	}
 
@@ -147,6 +156,19 @@ func (j *Judge) insert(ctx context.Context, answer *Answer, change sqltext.Chang
 	}
 
 	j.inserts[answer.Statement.Prefix()] = *answer
+
+	return nil
+}
+
+// alone makes sure that a statement reaches nothing large beside the tables that it names.
+func (j *Judge) alone(work *writing) error {
+	if work.calls {
+		return errCalls
+	}
+
+	if beyond := j.large(work.reached); len(beyond) > 0 {
+		return fmt.Errorf("%w: a trigger also uses %s", errReach, strings.Join(beyond, " and "))
+	}
 
 	return nil
 }
@@ -178,7 +200,7 @@ type subject struct {
 
 func (s *subject) all() []sqltext.Name { return slices.Concat(s.targets, s.around) }
 
-func (j *Judge) change(ctx context.Context, answer *Answer, change sqltext.Change) error {
+func (j *Judge) change(ctx context.Context, answer *Answer, change *sqltext.Change) error {
 	about, err := j.look(ctx, answer.Statement, change)
 	if err != nil {
 		return errors.Join(err, j.settle(ctx, answer.Statement, about))
@@ -190,7 +212,8 @@ func (j *Judge) change(ctx context.Context, answer *Answer, change sqltext.Chang
 		return j.lab.Restore(ctx, about.kept, nil) //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err := j.examine(ctx, answer, about); err != nil {
+	err = j.examine(ctx, answer, about)
+	if err != nil {
 		return errors.Join(err, j.settle(ctx, answer.Statement, about))
 	}
 
@@ -247,9 +270,9 @@ func (j *Judge) carryOut(ctx context.Context, about *subject) error {
 }
 
 // look finds the tables that a change is about and tries it once.
-func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change sqltext.Change) (*subject, error) {
+func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) (*subject, error) {
 	about := &subject{
-		change: change, text: statement.Text, renamed: statement.RenamedColumns(),
+		change: *change, text: statement.Text, renamed: statement.RenamedColumns(),
 		before: map[sqltext.Name]*lab.Shape{}, after: map[sqltext.Name]*lab.Shape{},
 	}
 
@@ -303,15 +326,8 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 			return err //nolint:wrapcheck // the lab says what it did
 		}
 
-		if found.Exists && !j.lab.Mine(found.Name) {
-			return fmt.Errorf("%w: %s appeared, and lockcost did not make it", lab.ErrForeign, found.Name)
-		}
-
-		if found.Exists && !found.View {
-			err = errors.Join(j.stored(found), j.lab.Match(ctx, found.Name))
-			if err != nil {
-				return fmt.Errorf("%s: %w", found.Name.Table, err)
-			}
+		if err := j.like(ctx, found); err != nil {
+			return err
 		}
 
 		if slices.Contains(about.targets, found.Name) {
@@ -323,6 +339,27 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 		if found.Exists {
 			about.present = append(about.present, found.Name)
 		}
+	}
+
+	return nil
+}
+
+// like gives a table that is there the state that it has in production.
+func (j *Judge) like(ctx context.Context, found lab.Found) error {
+	if !found.Exists {
+		return nil
+	}
+
+	if !j.lab.Mine(found.Name) {
+		return fmt.Errorf("%w: %s appeared, and lockcost did not make it", lab.ErrForeign, found.Name)
+	}
+
+	if found.View {
+		return nil
+	}
+
+	if err := errors.Join(j.stored(found), j.lab.Match(ctx, found.Name)); err != nil {
+		return fmt.Errorf("%s: %w", found.Name.Table, err)
 	}
 
 	return nil

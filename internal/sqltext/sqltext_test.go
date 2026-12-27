@@ -9,12 +9,15 @@ import (
 )
 
 const (
-	one     = "SELECT 1"
-	two     = "SELECT 2"
-	altersA = "alter table a"
-	unknown = "unknown"
-	writes  = "write"
-	guarded = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
+	one      = "SELECT 1"
+	two      = "SELECT 2"
+	altersA  = "alter table a"
+	unknown  = "unknown"
+	writes   = "write"
+	writesA  = "write a"
+	createsA = "create table a"
+	copiesA  = "create table a copies"
+	guarded  = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
 )
 
 func mysql() sqltext.Dialect { return sqltext.Dialect{Version: 80413} }
@@ -120,21 +123,21 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 		"ALTER TABLE a ADD c INT, RENAME x.b":                               "alter table a > x.b",
 		"ALTER TABLE a RENAME COLUMN b TO c":                                altersA,
 		"ALTER TABLE a ADD CONSTRAINT c CHECK (b in (1, RENAME))":           altersA,
-		"RENAME TABLE a TO t, b TO a, a TO c":                               "rename table a > t b > a a > c",
+		"RENAME TABLE a TO t, b TO a, c TO d":                               "rename table a > t b > a c > d",
 		"ALTER TABLE a EXCHANGE PARTITION p WITH TABLE x.b":                 "alter table a + p x.b",
 		"ALTER TABLE a CONVERT PARTITION p TO TABLE b":                      "alter table a + p b",
 		"ALTER TABLE a CONVERT TABLE b TO PARTITION p VALUES LESS THAN (1)": "alter table a +  b",
 		"ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4":                    altersA,
-		"CREATE TABLE a (b INT) WITH SYSTEM VERSIONING":                     "create table a",
-		"CREATE TABLE a LIKE b":                                             "create table a",
-		"CREATE TABLE a AS TABLE b":                                         "create table a copies",
-		"CREATE TABLE a WITH c AS (SELECT 1) SELECT * FROM c":               "create table a copies",
+		"CREATE TABLE a (b INT) WITH SYSTEM VERSIONING":                     createsA,
+		"CREATE TABLE a LIKE b":                                             createsA,
+		"CREATE TABLE a AS TABLE b":                                         copiesA,
+		"CREATE TABLE a WITH c AS (SELECT 1) SELECT * FROM c":               copiesA,
 		"ALTER DATABASE a CHARACTER SET utf8mb4":                            unknown,
 		"ALTER TABLE":                                                       unknown,
 		"CREATE UNIQUE INDEX i USING BTREE ON a (b)":                        "create index a",
 		"CREATE INDEX IF NOT EXISTS i ON x.a (b)":                           "create index x.a",
-		"CREATE TABLE IF NOT EXISTS a (b INT)":                              "create table a",
-		"CREATE TABLE a AS SELECT 1":                                        "create table a copies",
+		"CREATE TABLE IF NOT EXISTS a (b INT)":                              createsA,
+		"CREATE TABLE a AS SELECT 1":                                        copiesA,
 		"CREATE OR REPLACE TABLE a (b INT)":                                 unknown,
 		"CREATE TEMPORARY TABLE a (b INT)":                                  unknown,
 		"CREATE DEFINER=`a`@`b` TRIGGER t BEFORE INSERT ON a FOR EACH":      "create trigger a",
@@ -157,9 +160,9 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 		"TRUNCATE TABLE a":              "truncate a",
 		"OPTIMIZE LOCAL TABLE a, b":     "optimize a b",
 		"INSERT INTO a (b) VALUES (1)":  "insert a",
-		"INSERT INTO a SELECT * FROM b": "write a",
-		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1": "write a",
-		"REPLACE INTO a VALUES (1)":                            "write a",
+		"INSERT INTO a SELECT * FROM b": writesA,
+		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1": writesA,
+		"REPLACE INTO a VALUES (1)":                            writesA,
 		"UPDATE a SET b=1":                                     "write",
 		"DELETE FROM a WHERE b=1":                              writes,
 		"WITH c AS (SELECT 1) DELETE FROM a":                   writes,
@@ -180,13 +183,21 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 		"GRANT ALL ON a TO b":                                  unknown,
 		"/*!40000 ALTER TABLE `a` DISABLE KEYS */":             altersA,
 	} {
-		if got := summary(split(t, script, mysql())[0].Read()); got != want {
+		if got := read(t, script); got != want {
 			t.Errorf("%s: got %q, want %q", script, got, want)
 		}
 	}
 }
 
-func summary(change sqltext.Change) string {
+func read(t *testing.T, script string) string {
+	t.Helper()
+
+	change := split(t, script, mysql())[0].Read()
+
+	return summary(&change)
+}
+
+func summary(change *sqltext.Change) string {
 	parts := []string{string(change.Kind)}
 
 	for i, target := range change.Targets {

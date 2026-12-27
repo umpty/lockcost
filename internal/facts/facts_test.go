@@ -46,6 +46,9 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 {"stored": "totals", "columns": 2}
 {"inside": "shop/orders", "columns": 7, "versions": 4}
 {"inside": "shop/orders_old", "columns": 90, "versions": 60}
+{"space": "shop/orders", "size": 114688}
+{"space": "shop/orders_old", "size": 999999}
+{"variable": "tx_isolation", "value": "READ-COMMITTED"}
 {"transactions": 2, "oldest": 75}
 {"replicas": 2}
 `+end)
@@ -54,9 +57,9 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 	want := &facts.Facts{
 		Version: "8.4.13", Build: "MySQL Community Server - GPL", Schema: shop, Oldest: 75 * time.Second, Replicas: 2,
 		Settings: map[string]string{
-			"log_bin": "ON", "innodb_buffer_pool_size": "134217728", "innodb_online_alter_log_max_size": "1048576", mode: "STRICT_TRANS_TABLES",
+			"log_bin": "ON", "innodb_buffer_pool_size": "134217728", "innodb_online_alter_log_max_size": "1048576", "transaction_isolation": "READ-COMMITTED", mode: "STRICT_TRANS_TABLES",
 		},
-		Tables: map[string]facts.Table{"orders": {Rows: 1000, Data: 4096, Indexes: 1024, Engine: "InnoDB", Hidden: hidden}},
+		Tables: map[string]facts.Table{"orders": {Rows: 1000, Data: 4096, Indexes: 1024, Engine: "InnoDB", Hidden: hidden, File: 114688}},
 	}
 
 	if !reflect.DeepEqual(known, want) {
@@ -104,6 +107,64 @@ func TestFollowsATableToItsNewName(t *testing.T) {
 	}
 }
 
+func TestComparesTheStatisticsWithTheFile(t *testing.T) {
+	t.Parallel()
+
+	const mb = 1 << 20
+
+	for name, test := range map[string]struct {
+		table facts.Table
+		stale bool
+	}{
+		"as counted":                  {facts.Table{Rows: 1000, Data: 90 * mb, Indexes: 5 * mb, Free: 4 * mb, File: 100 * mb}, false},
+		"counted when it was empty":   {facts.Table{Rows: 0, Data: 16384, Free: 4 * mb, File: 100 * mb}, true},
+		"counted when it was small":   {facts.Table{Rows: 100, Data: 10 * mb, Free: 4 * mb, File: 100 * mb}, true},
+		"counted before it was freed": {facts.Table{Rows: 1000, Data: 90 * mb, Free: 0, File: 10 * mb}, true},
+		"emptied by deletes":          {facts.Table{Rows: 10, Data: 1 * mb, Free: 95 * mb, File: 100 * mb}, false},
+		"small":                       {facts.Table{Rows: 0, Data: 16384, File: 114688}, false},
+		"without a file of its own":   {facts.Table{Rows: 1000, Data: 90 * mb}, false},
+	} {
+		if got := test.table.Stale(); got != test.stale || test.table.Sized() == test.stale {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
+func TestFollowsSizesThroughAMigration(t *testing.T) {
+	t.Parallel()
+
+	name := func(table string) sqltext.Name { return sqltext.Name{Schema: shop, Table: table} }
+	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{"live": {Rows: 10, Data: 100}, "other": {Rows: 1, Data: 5}}}
+
+	known.Empty(name("copy"))
+
+	if !known.Bare(name("copy")) {
+		t.Error("a new table is not bare")
+	}
+
+	known.Grow(name("copy"), []sqltext.Name{name("live"), name("other")})
+	known.Rename(name("live"), name("old"))
+	known.Rename(name("copy"), name("live"))
+	known.Empty(name("other"))
+	known.Grow(name("other"), []sqltext.Name{name("nobody knows")})
+
+	want := map[string]facts.Table{"live": {Rows: 11, Data: 105}, "old": {Rows: 10, Data: 100}, "other": {Unknown: true}}
+	if !reflect.DeepEqual(known.Tables, want) {
+		t.Errorf("got  %+v\nwant %+v", known.Tables, want)
+	}
+
+	var nothing *facts.Facts
+
+	nothing.Empty(name("a"))
+	nothing.Blur(name("a"))
+	nothing.Rename(name("a"), name("b"))
+	nothing.Grow(name("a"), []sqltext.Name{name("b")})
+
+	if _, there := nothing.Table(name("a")); there || nothing.Bare(name("a")) {
+		t.Error("something is known without facts")
+	}
+}
+
 func TestFindsATableByTheNameOfItsFile(t *testing.T) {
 	t.Parallel()
 
@@ -112,10 +173,17 @@ func TestFindsATableByTheNameOfItsFile(t *testing.T) {
 {"inside": "shop/big@002dtable", "columns": 4, "versions": 2}
 {"inside": "shop/parts#p#p0", "columns": 4, "versions": 1}
 {"inside": "shop/parts#P#p1", "columns": 4, "versions": 3}
+{"space": "shop/parts#P#p0", "size": 1000}
+{"space": "shop/parts#p#p1", "size": 2000}
+{"space": "shop/big@002dtable", "size": 4000}
 `+end)
 
 	if got := known.Tables["big-table"].Hidden.Versions; got != 2 {
 		t.Errorf("versions of big-table = %d, want 2", got)
+	}
+
+	if parts, big := known.Tables["parts"].File, known.Tables["big-table"].File; parts != 3000 || big != 4000 {
+		t.Errorf("files of %d and %d bytes", parts, big)
 	}
 
 	if got := known.Tables["parts"].Hidden.Versions; got != 3 {

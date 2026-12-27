@@ -87,7 +87,7 @@ type Server struct {
 }
 
 // Open connects to a scratch server, and starts it first when it is an image.
-func Open(ctx context.Context, options Options) (*Server, error) {
+func Open(ctx context.Context, options *Options) (*Server, error) {
 	address, isAddress, err := parse(options.Server)
 	if err != nil {
 		return nil, err
@@ -136,7 +136,7 @@ func parse(server string) (address *url.URL, isAddress bool, err error) {
 }
 
 // start runs a container that ends by itself, also when nobody is left to stop it.
-func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
+func (s *Server) start(ctx context.Context, options *Options) (*url.URL, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, ErrDocker
 	}
@@ -213,7 +213,7 @@ func (s *Server) runs(ctx context.Context) bool {
 }
 
 // fetch gets the image when it is not there yet.
-func fetch(ctx context.Context, options Options) error {
+func fetch(ctx context.Context, options *Options) error {
 	if _, err := output(docker(ctx, "image", "inspect", options.Server)); err == nil {
 		return nil
 	}
