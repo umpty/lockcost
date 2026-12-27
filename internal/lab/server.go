@@ -155,7 +155,7 @@ func (s *Server) start(ctx context.Context, options *Options) (*url.URL, error) 
 	s.container, s.Own = "lockcost-"+strings.ToLower(rand.Text()), true
 
 	arguments := []string{
-		"run", "--detach", "--pull", "never", "--name", s.container, "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"run", "--detach", "--pull", "never", "--name", s.container, "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g", "--pids-limit", "500",
 		setting, "MYSQL_ROOT_PASSWORD", setting, "MARIADB_ROOT_PASSWORD", setting, "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
 		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",

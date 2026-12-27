@@ -377,6 +377,9 @@ type answers struct {
 	Statements []answered `json:"statements"`
 }
 
+//nolint:gochecknoglobals // all tests share the machine
+var stage = make(chan struct{}, 1)
+
 type production struct {
 	name    string
 	address string
@@ -406,8 +409,18 @@ func docker(t *testing.T, arguments ...string) string {
 func produce(t *testing.T, image string, flags ...string) *production {
 	t.Helper()
 
+	// Next to the scratch server of the program there is only one more at a time, however many tests wait.
+	stage <- struct{}{}
+
+	t.Cleanup(func() { <-stage })
+
+	processors := "1"
+	if os.Getenv("CI") != "" {
+		processors = "2"
+	}
+
 	arguments := []string{
-		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", processors, "--memory", "1g", "--pids-limit", "500",
 		setting, "MYSQL_ROOT_PASSWORD=lab", setting, "MARIADB_ROOT_PASSWORD=lab", setting, "MYSQL_ROOT_HOST=%",
 		"--entrypoint", "sh", image, "-c", `exec timeout 3600 "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 	}
