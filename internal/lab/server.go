@@ -128,11 +128,15 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 		return nil, ErrDocker
 	}
 
+	if err := sweep(ctx); err != nil {
+		return nil, err
+	}
+
 	options.Progress("starting " + options.Server + " in Docker")
 
 	password := rand.Text()[:passwordSize]
 	arguments := []string{
-		"run", "--detach", "--rm", "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"run", "--detach", "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
 		"--env", "MYSQL_ROOT_PASSWORD", "--env", "MARIADB_ROOT_PASSWORD", "--env", "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
 		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",
@@ -162,6 +166,20 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 	return &url.URL{Scheme: "mysql", User: url.UserPassword("root", password), Host: first}, nil
 }
 
+// sweep removes what a run left behind that was killed. Its container ended by itself.
+func sweep(ctx context.Context) error {
+	left, err := output(exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet", "--filter", "label="+label, "--filter", "status=exited"))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrStart, err)
+	}
+
+	for _, container := range strings.Fields(left) {
+		_, _ = output(exec.CommandContext(ctx, "docker", "rm", "--volumes", container)) //nolint:errcheck // another run may have removed it first
+	}
+
+	return nil
+}
+
 func keys(settings map[string]string) func(func(string) bool) {
 	return func(yield func(string) bool) {
 		for name := range settings {
@@ -187,9 +205,12 @@ func output(command *exec.Cmd) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// died tells why a container is gone.
+// died tells why the server in a container does not answer.
 func (s *Server) died(ctx context.Context) error {
-	logs, _ := exec.CommandContext(ctx, "docker", "logs", "--tail", logLines, s.container).CombinedOutput() //nolint:errcheck // the container may be gone with its log
+	logs, err := exec.CommandContext(ctx, "docker", "logs", "--tail", logLines, s.container).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w, and its log cannot be read: %w", ErrStart, err)
+	}
 
 	return fmt.Errorf("%w: %s", ErrStart, strings.TrimSpace(string(logs)))
 }
@@ -225,8 +246,13 @@ func (s *Server) connect(ctx context.Context, address *url.URL) error {
 			return fmt.Errorf("connect to %s: %w", s.Name, err)
 		}
 
-		if _, gone := output(exec.CommandContext(ctx, "docker", "inspect", s.container)); gone != nil || time.Since(started) > startLimit {
+		running, gone := output(exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", s.container))
+		if gone != nil || running != "true" {
 			return s.died(ctx)
+		}
+
+		if time.Since(started) > startLimit {
+			return fmt.Errorf("%w: %w", s.died(ctx), err)
 		}
 
 		select {

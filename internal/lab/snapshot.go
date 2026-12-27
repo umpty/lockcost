@@ -32,16 +32,6 @@ type Snapshot struct {
 	others []sqltext.Name
 }
 
-// WithDocumentID returns the same tables with the column that a full text index leaves behind.
-func (s *Snapshot) WithDocumentID() *Snapshot {
-	changed := &Snapshot{others: s.others, tables: slices.Clone(s.tables)}
-	for i := range changed.tables {
-		changed.tables[i].hidden.DocumentID = true
-	}
-
-	return changed
-}
-
 // Names lists every table that was there when the snapshot was taken.
 func (s *Snapshot) Names() []sqltext.Name {
 	names := slices.Clone(s.others)
@@ -275,6 +265,8 @@ func (l *Lab) rebuild(ctx context.Context, kept table) error {
 var (
 	ErrHidden = errors.New("the state that this table has in production could not be repeated")
 	ErrDrift  = errors.New("the schema is not that of production")
+
+	errState = errors.New("the table came out differently")
 )
 
 // Hide gives a table that was just loaded the state that it has in production.
@@ -316,14 +308,43 @@ func (l *Lab) hide(ctx context.Context, name sqltext.Name, hidden Hidden) error 
 		}
 	}
 
-	return l.age(ctx, name, hidden.Versions-state.Versions)
+	if err := l.age(ctx, name, hidden.Versions-state.Versions); err != nil {
+		return err
+	}
+
+	made, err := l.state(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	if made.DocumentID != (hidden.DocumentID || state.DocumentID) || made.Versions != max(hidden.Versions, state.Versions) ||
+		hidden.RowFormat != "" && !strings.EqualFold(hidden.RowFormat, made.RowFormat) {
+		return fmt.Errorf("%w: made %+v instead of %+v", errState, made, hidden)
+	}
+
+	return nil
 }
 
-// leaveDocumentID adds and drops a full text index, which leaves a hidden column behind.
+// leaveDocumentID adds and drops a full text index, which leaves a hidden column behind. Any later rebuild
+// removes that column, so in production the text it was made for is still there.
 func (l *Lab) leaveDocumentID(ctx context.Context, name sqltext.Name) error {
-	return each(ctx, l.admin,
-		"ALTER TABLE "+name.String()+" ADD COLUMN lockcost_text VARCHAR(8), ADD FULLTEXT INDEX lockcost_text (lockcost_text)",
-		"ALTER TABLE "+name.String()+" DROP INDEX lockcost_text, DROP COLUMN lockcost_text")
+	texts, err := l.strings(ctx, `SELECT column_name FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ? AND data_type IN ('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext')
+		ORDER BY ordinal_position`, name.Schema, name.Table)
+	if err != nil {
+		return err
+	}
+
+	refused := errState
+
+	for _, text := range texts {
+		refused = each(ctx, l.admin, "ALTER TABLE "+name.String()+" ADD FULLTEXT INDEX lockcost_text ("+sqltext.Quote(text)+")")
+		if refused == nil {
+			return each(ctx, l.admin, "ALTER TABLE "+name.String()+" DROP INDEX lockcost_text")
+		}
+	}
+
+	return refused
 }
 
 // age puts a table through as many instant changes as it had in production.

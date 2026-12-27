@@ -39,7 +39,7 @@ const (
 	enough       = 60 * time.Second
 
 	mostGrowth = 0.2
-	lowEnd     = 0.5
+	lowEnd     = 0.4
 	highEnd    = 1.5
 	disturbed  = 2
 )
@@ -173,12 +173,14 @@ func (j *Judge) doubt(ctx context.Context, answer *Answer, about *subject) error
 		return nil
 	}
 
-	worst, err := j.ask(ctx, answer.Statement, &subject{kept: about.kept.WithDocumentID()}, j.ways(answer.Statement.Asked()))
+	others := slices.DeleteFunc(j.ways(answer.Statement.Asked()), func(way sqltext.Clauses) bool { return way.Algorithm == instant })
+
+	worst, err := j.ask(ctx, answer.Statement, about, others)
 	if err != nil {
 		return err
 	}
 
-	if !worst.known || worst.clauses.Algorithm == instant {
+	if !worst.known {
 		return nil
 	}
 

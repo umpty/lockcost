@@ -1,0 +1,11 @@
+IMAGE ?= mysql:8.4.13
+CASE ?=
+
+ifneq ($(shell docker version --format '{{.Server.Os}}' 2> /dev/null),linux)
+COVERAGE := 45
+endif
+
+.PHONY: prove
+
+prove:
+	LOCKCOST_PROVE="$(IMAGE)" LOCKCOST_CASE="$(CASE)" go test -count 1 -v -timeout 40m -run TestProveAnswers ./cmd/lockcost

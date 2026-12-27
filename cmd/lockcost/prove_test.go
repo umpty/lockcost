@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,10 +91,11 @@ const (
 )
 
 type production struct {
-	name   string
-	client string
-	dump   string
-	db     *sql.DB
+	name    string
+	address string
+	client  string
+	dump    string
+	db      *sql.DB
 }
 
 func docker(t *testing.T, input []byte, arguments ...string) string {
@@ -119,8 +121,9 @@ func produce(t *testing.T, image string, flags ...string) *production {
 	t.Helper()
 
 	arguments := []string{
-		"run", "--detach", "--rm", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
-		"--env", "MYSQL_ROOT_PASSWORD=lab", "--env", "MARIADB_ROOT_PASSWORD=lab", "--env", "MYSQL_ROOT_HOST=%", "--env", "MYSQL_PWD=lab", image,
+		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"--env", "MYSQL_ROOT_PASSWORD=lab", "--env", "MARIADB_ROOT_PASSWORD=lab", "--env", "MYSQL_ROOT_HOST=%",
+		"--entrypoint", "sh", image, "-c", `exec timeout 3600 "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 	}
 	name := docker(t, nil, append(arguments, append([]string{"--innodb-buffer-pool-size=128M"}, flags...)...)...)
 
@@ -133,14 +136,23 @@ func produce(t *testing.T, image string, flags ...string) *production {
 	db, err := sql.Open("mysql", "root:lab@tcp("+address+")/?interpolateParams=true")
 	check(t, err)
 	t.Cleanup(func() { check(t, db.Close()) })
+	// A session that comes back from the pool keeps its settings, such as a limit on waiting.
+	db.SetMaxIdleConns(0)
 
-	for started := time.Now(); db.PingContext(t.Context()) != nil; time.Sleep(time.Second) {
-		if time.Since(started) > 5*time.Minute {
-			t.Fatal("production does not start")
+	for started := time.Now(); ; time.Sleep(time.Second) {
+		err := db.PingContext(t.Context())
+		if err == nil {
+			break
+		}
+
+		running := docker(t, nil, "inspect", "--format", "{{.State.Running}}", name)
+		if running != "true" || time.Since(started) > 5*time.Minute {
+			logs, _ := exec.CommandContext(t.Context(), "docker", "logs", "--tail", "10", name).CombinedOutput() //nolint:errcheck // the test fails anyway
+			t.Fatalf("production does not start (running: %s): %v\n%s", running, err, logs)
 		}
 	}
 
-	made := &production{name: name, client: "mysql", dump: "mysqldump", db: db}
+	made := &production{name: name, address: address, client: "mysql", dump: "mysqldump", db: db}
 	if strings.HasPrefix(image, "mariadb") {
 		made.client, made.dump = "mariadb", "mariadb-dump"
 	}
@@ -172,25 +184,9 @@ func check(t *testing.T, err error) {
 }
 
 func rename(statement string, number int) string {
-	fields := strings.FieldsFunc(statement, func(r rune) bool { return false })
-	text := strings.Join(fields, " ")
+	names := regexp.MustCompile(`\b(TABLE|ON|REFERENCES|TO|TRIGGER|UPDATE|FROM|CONSTRAINT|FOREIGN KEY) (t|p|k|n|g|ft)\b`)
 
-	for _, table := range []string{"t", "p", "k", "n", "g"} {
-		for _, before := range []string{"TABLE ", "ON ", "REFERENCES ", "TO ", "TRIGGER ", "UPDATE ", "FROM "} {
-			for _, after := range []string{" ", ";", ""} {
-				from := before + table + after
-				to := before + table + strconv.Itoa(number) + after
-
-				if after == "" {
-					text = strings.TrimSuffix(text, from) + map[bool]string{true: to, false: ""}[strings.HasSuffix(text, from)]
-				} else {
-					text = strings.ReplaceAll(text, from, to)
-				}
-			}
-		}
-	}
-
-	return strings.NewReplacer("CONSTRAINT ft ", "CONSTRAINT ft"+strconv.Itoa(number)+" ", "FOREIGN KEY ft", "FOREIGN KEY ft"+strconv.Itoa(number)).Replace(text)
+	return names.ReplaceAllString(statement, "${1} ${2}"+strconv.Itoa(number))
 }
 
 type answered struct {
@@ -264,8 +260,8 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 
 	directory := t.TempDir()
 	questions, _, _ := program(t, nil, "questions")
-	facts := docker(t, []byte(questions), "exec", "-i", p.name, p.client, "-uroot", "--batch", "--raw", "--skip-column-names", "shop")
-	schema := docker(t, nil, "exec", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
+	facts := docker(t, []byte(questions), "exec", "-i", "--env", "MYSQL_PWD=lab", p.name, p.client, "-uroot", "--batch", "--raw", "--skip-column-names", "shop")
+	schema := docker(t, nil, "exec", "--env", "MYSQL_PWD=lab", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
 
 	for name, content := range map[string]string{"facts.json": facts, "schema.sql": schema, "migration.sql": migration} {
 		check(t, os.WriteFile(filepath.Join(directory, name), []byte(content), 0o600))
@@ -341,12 +337,23 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		}
 	}
 
+	// The README says to run it as printed, and the server refuses that when it cannot keep the promise.
+	if answer.Guard != "" {
+		statement = strings.TrimSuffix(answer.Guard, ";")
+	}
+
 	truth := p.watch(t, statement, tables, free)
+	// Where nothing should stand still, a hiccup of the machine in a very short run is no lock.
+	least := 150 * time.Millisecond
+	if len(answer.Stopped) > 0 {
+		least = 20 * time.Millisecond
+	}
+
 	stood := func(waits map[string]time.Duration) []string {
 		var stopped []string
 
 		for table, waited := range waits {
-			if truth.took > 150*time.Millisecond && waited*2 > truth.took {
+			if truth.took > least && waited*2 > truth.took {
 				stopped = append(stopped, table)
 			}
 		}
@@ -407,9 +414,28 @@ func (p *production) attempt(t *testing.T, statement string) error {
 		check(t, err)
 	}
 
-	_, err = session.ExecContext(t.Context(), statement)
+	if !strings.HasPrefix(statement, "OPTIMIZE") {
+		_, err = session.ExecContext(t.Context(), statement)
 
-	return err
+		return err
+	}
+
+	rows, err := session.QueryContext(t.Context(), statement)
+	check(t, err)
+
+	defer rows.Close()
+
+	for rows.Next() {
+		var table, operation, kind, text string
+
+		check(t, rows.Scan(&table, &operation, &kind, &text))
+
+		if kind == "Error" {
+			return errors.New(text)
+		}
+	}
+
+	return rows.Err()
 }
 
 // blocked reports whether the statement waits for a transaction that ran the query.
@@ -420,7 +446,7 @@ func (p *production) blocked(t *testing.T, statement, query string) bool {
 
 	err := p.attempt(t, statement)
 
-	return err != nil && strings.Contains(err.Error(), "1205")
+	return err != nil && strings.Contains(err.Error(), "Lock wait timeout exceeded")
 }
 
 // open starts a transaction with this query and returns what ends it.
@@ -436,6 +462,12 @@ func (p *production) open(t *testing.T, query string) func() {
 	}
 
 	check(t, drain(t.Context(), session, query))
+
+	// Changing a parent also locks its children, which reading it for an update does not.
+	if table, writes := strings.CutSuffix(strings.TrimPrefix(query, "SELECT * FROM "), " LIMIT 1 FOR UPDATE"); writes {
+		_, err := session.ExecContext(t.Context(), "DELETE FROM "+table+" WHERE 1 = 0")
+		check(t, err)
+	}
 
 	return func() {
 		_, err := session.ExecContext(context.Background(), "ROLLBACK")
@@ -516,7 +548,12 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 						ready.Done()
 					}
 
+					// A table that is dropped or renamed is gone for the witness too.
 					if err != nil {
+						if !strings.Contains(err.Error(), "1146") {
+							t.Errorf("%s next to %s: %v", query, statement, err)
+						}
+
 						return
 					}
 

@@ -63,7 +63,7 @@ func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Na
 	done := make(chan error, 1)
 
 	go func() {
-		_, err := l.mover.ExecContext(ctx, statement)
+		_, err := l.move(ctx, statement)
 		done <- err
 	}()
 

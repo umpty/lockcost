@@ -3,8 +3,10 @@ package lab
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,7 +64,7 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run := Run{}
 	started := time.Now()
 
-	result, refused := l.mover.ExecContext(ctx, statement)
+	copied, refused := l.move(ctx, statement)
 
 	ended := time.Now()
 
@@ -72,14 +74,8 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 		return run, fmt.Errorf("run %s: %w", Short(statement), ctx.Err())
 	}
 
-	run.Took, run.Refused = ended.Sub(started), refused
+	run.Took, run.Copied, run.Refused = ended.Sub(started), copied, refused
 	run.Stalls = beats.stalls(started, ended)
-
-	if refused == nil {
-		if run.Copied, err = result.RowsAffected(); err != nil {
-			return run, fmt.Errorf("run %s: %w", Short(statement), err)
-		}
-	}
 
 	operationsAfter, bytesAfter, err := l.disk(ctx)
 	if err != nil {
@@ -100,6 +96,52 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	}
 
 	return run, nil
+}
+
+// move runs a statement in the session that migrates and returns how many rows went through the server.
+func (l *Lab) move(ctx context.Context, statement string) (int64, error) {
+	read, err := sqltext.One(statement, 1, l.Dialect)
+	if err != nil {
+		return 0, err //nolint:wrapcheck // it says what is wrong with the statement
+	}
+
+	if read.Read().Kind == sqltext.Optimize {
+		return 0, l.maintain(ctx, statement)
+	}
+
+	result, err := l.mover.ExecContext(ctx, statement)
+	if err != nil {
+		return 0, err //nolint:wrapcheck // the caller reads the number of the error
+	}
+
+	return result.RowsAffected() //nolint:wrapcheck // it cannot fail with this driver
+}
+
+var errMaintain = errors.New("the server could not do it")
+
+// maintain runs OPTIMIZE TABLE, which tells what went wrong in its rows and not as an error.
+func (l *Lab) maintain(ctx context.Context, statement string) error {
+	rows, err := l.mover.QueryContext(ctx, statement)
+	if err != nil {
+		return err //nolint:wrapcheck // the caller reads the number of the error
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	var problems []error
+
+	for rows.Next() {
+		var table, operation, kind, text string
+		if err := rows.Scan(&table, &operation, &kind, &text); err != nil {
+			return fmt.Errorf("read what the server did: %w", err)
+		}
+
+		if strings.EqualFold(kind, "error") {
+			problems = append(problems, fmt.Errorf("%w: %s", errMaintain, text))
+		}
+	}
+
+	return errors.Join(append(problems, rows.Err())...)
 }
 
 // identities returns the number of each table, which changes when it is written anew.
@@ -161,7 +203,9 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 
 			session, err := l.session(ctx, l.Schema)
 			if err == nil {
-				err = touch(ctx, session, query)
+				if err = touch(ctx, session, query); err != nil {
+					err = errors.Join(err, session.Close())
+				}
 			}
 
 			if err != nil {

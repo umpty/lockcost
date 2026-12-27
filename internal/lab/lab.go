@@ -82,7 +82,11 @@ func (s *Server) session(ctx context.Context, schema string) (*sql.Conn, error) 
 		return nil, fmt.Errorf("open a session: %w", err)
 	}
 
-	return session, each(ctx, session, "USE "+sqltext.Quote(schema))
+	if err := each(ctx, session, "USE "+sqltext.Quote(schema)); err != nil {
+		return nil, errors.Join(err, session.Close())
+	}
+
+	return session, nil
 }
 
 func each(ctx context.Context, session *sql.Conn, statements ...string) error {

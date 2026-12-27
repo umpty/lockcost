@@ -3,7 +3,6 @@ package source
 
 import (
 	"fmt"
-	"io"
 
 	"github.com/umpty/lockcost/internal/sqltext"
 )
@@ -23,5 +22,3 @@ func Read(text string, dialect sqltext.Dialect) ([]sqltext.Statement, []Line, er
 
 	return statements, nil, nil
 }
-
-var _ io.Reader
