@@ -114,7 +114,7 @@ func (j *Judge) decide(answer *Answer, about *subject, said *word, seen *sight) 
 	}
 
 	if said.known || len(seen.runs) > 0 {
-		targets := []string{read.Targets[0].Table}
+		targets := append(make([]string, 0, len(read.Others)+1), read.Targets[0].Table)
 		for _, other := range read.Others {
 			targets = append(targets, other.Table)
 		}
