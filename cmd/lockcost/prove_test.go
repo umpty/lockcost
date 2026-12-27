@@ -110,6 +110,10 @@ func chains() []proof {
 		{setup: few, statement: "REPLACE INTO n SELECT id + 1000000, code FROM t", also: []string{"n"}},
 		{earlier: swap, statement: copying, also: []string{"o"}},
 		{earlier: swap, statement: "ALTER TABLE t ADD COLUMN extra INT", also: []string{"o"}},
+		{
+			earlier:   "CREATE TABLE n LIKE t; INSERT INTO n SELECT * FROM t",
+			statement: "ALTER TABLE n ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)", also: []string{"p"},
+		},
 		{earlier: swap, statement: "DROP TABLE o", also: []string{"o"}},
 		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e", also: []string{"e"}, unsized: true},
 		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e WITHOUT VALIDATION", also: []string{"e"}},

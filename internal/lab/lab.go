@@ -47,6 +47,8 @@ type Lab struct {
 	numbered int64
 	// buffer is what the memory for tables was last set to.
 	buffer int64
+	// place is the database that a schema is in while it is loaded.
+	place string
 	// Loaded says that a schema was given.
 	Loaded bool
 }
@@ -137,7 +139,7 @@ func (l *Lab) Load(ctx context.Context, dump string) error {
 		}
 	}
 
-	l.Loaded = len(statements) > 0
+	l.Loaded, l.place = len(statements) > 0, ""
 
 	if err := l.loose(ctx); err != nil {
 		return err
@@ -173,12 +175,24 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 
 	l.announce(statement)
 
-	return each(ctx, l.admin, statement.Text)
+	if err := each(ctx, l.admin, statement.Text); err != nil {
+		return err
+	}
+
+	if change.Kind == sqltext.Use {
+		l.place = change.Targets[0].Table
+	}
+
+	return nil
 }
 
 // announce notes what a statement is about to make.
 func (l *Lab) announce(statement sqltext.Statement) {
 	for _, name := range statement.Makes() {
+		if name.Schema == "" && l.place != "" {
+			name.Schema = l.place
+		}
+
 		l.note(l.Full(name))
 	}
 }

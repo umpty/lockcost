@@ -249,7 +249,8 @@ func (j *Judge) examine(ctx context.Context, answer *Answer, about *subject) err
 	switch {
 	case about.change.Copies:
 		return j.copies(ctx, answer, about)
-	case !creates && len(j.live(about.present)) > 0:
+	// A table that nobody uses yet can still hold up one that is in use, by a foreign key between the two.
+	case !creates && len(j.live(slices.Concat(about.present, about.around))) > 0:
 		return j.weigh(ctx, answer, about)
 	case len(answer.Waits) > 0:
 		answer.Verdict = Moment

@@ -38,7 +38,7 @@ func (j *Judge) largest(about *subject) *sizing {
 	chosen := &sizing{}
 
 	for _, target := range about.targets {
-		if about.before[target] == nil || j.isFresh(target) {
+		if about.before[target] == nil || j.isFresh(target) && len(j.live(about.around)) == 0 {
 			continue
 		}
 
@@ -114,8 +114,12 @@ func (j *Judge) decide(answer *Answer, about *subject, said *word, seen *sight) 
 	}
 
 	if said.known || len(seen.runs) > 0 {
-		answer.Verdict, answer.Stopped = judged(answer, said, seen, read.Targets[0].Table)
-		answer.Stopped = j.inUse(about, answer.Stopped)
+		targets := []string{read.Targets[0].Table}
+		for _, other := range read.Others {
+			targets = append(targets, other.Table)
+		}
+
+		j.settled(answer, about, said, seen, targets)
 
 		return
 	}
@@ -130,6 +134,18 @@ func (j *Judge) decide(answer *Answer, about *subject, said *word, seen *sight) 
 	answer.Reason = "the server has no way to ask how it does this, and it was not seen on rows"
 }
 
+// settled gives the verdict as those see it who use the tables. A table that nobody else knows yet holds up nobody.
+func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight, targets []string) {
+	verdict, stopped := judged(answer, said, seen, targets)
+	used := j.inUse(about, stopped)
+
+	if len(stopped) > 0 && len(used) == 0 {
+		verdict = Online
+	}
+
+	answer.Verdict, answer.Stopped = verdict, used
+}
+
 // inUse leaves out the tables that nobody else knows yet.
 func (j *Judge) inUse(about *subject, tables []string) []string {
 	return slices.DeleteFunc(tables, func(table string) bool {
@@ -140,7 +156,7 @@ func (j *Judge) inUse(about *subject, tables []string) []string {
 }
 
 // judged returns the verdict on what the server explained or what was seen on rows, and the tables that others wait for.
-func judged(answer *Answer, said *word, seen *sight, target string) (verdict Verdict, stopped []string) {
+func judged(answer *Answer, said *word, seen *sight, targets []string) (verdict Verdict, stopped []string) {
 	last := seen.last()
 	unseen := len(seen.runs) == 0 && said.clauses.Algorithm != instant
 
@@ -148,7 +164,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 		return Moment, nil
 	}
 
-	writes, reads := waiting(said, last, target)
+	writes, reads := waiting(said, last, targets[0])
 
 	switch {
 	case len(reads) > 0:
@@ -156,7 +172,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 	case len(writes) > 0:
 		return WritesWait, writes
 	case !said.known && last.Took < tellable:
-		return AllWait, []string{target}
+		return AllWait, targets
 	default:
 		return Online, nil
 	}

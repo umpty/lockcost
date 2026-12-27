@@ -69,6 +69,9 @@ func (p *production) judged(t *testing.T, facts, migration string) (last answere
 	return document.Statements[len(document.Statements)-1], code
 }
 
+// stands is for a change that is too short here to see whether readers stand still as well.
+const stands = "wait"
+
 type expected struct {
 	migration string
 	verdict   string
@@ -82,12 +85,12 @@ func (p *production) expect(t *testing.T, facts string, cases []expected) {
 
 	for _, test := range cases {
 		answer, _ := p.judged(t, facts, test.migration)
-		if answer.Verdict != test.verdict {
+		if answer.Verdict != test.verdict && (test.verdict != stands || !strings.HasSuffix(answer.Verdict, " wait")) {
 			t.Errorf("%s: %s (%s), want %s", test.migration, answer.Verdict, answer.Reason, test.verdict)
 		}
 
 		stopped := slices.Sorted(slices.Values(answer.Stopped))
-		if test.verdict == waits && strings.Join(stopped, " ") != test.stopped {
+		if (test.verdict == waits || test.verdict == stands) && strings.Join(stopped, " ") != test.stopped {
 			t.Errorf("%s: %q stand still, want %q", test.migration, stopped, test.stopped)
 		}
 
@@ -127,8 +130,13 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 		{swap + "ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},          //nolint:unqueryvet // as people write it
 		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive", ""},
 		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, "not known"},
+		{
+			"CREATE TABLE fresh LIKE archive;\nINSERT INTO fresh SELECT * FROM archive;\nALTER TABLE fresh ADD FOREIGN KEY (customer_id) REFERENCES orders (id)",
+			waits, "orders", "",
+		},
+		{"CREATE TABLE fresh LIKE archive;\nALTER TABLE fresh ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
 		{"DROP TABLE archive;\nCREATE TABLE archive (id INT PRIMARY KEY);\nALTER TABLE archive ADD COLUMN x INT", moment, "", ""},
-		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch", waits, "arch parted", ""},
+		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch", stands, "arch parted", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch WITHOUT VALIDATION", moment, "", ""},
 		{"DELETE FROM customers WHERE id = 1", unjudged, "", "it also changes rows of orders"},
 		{"UPDATE customers SET name = 'x' WHERE id = 1", moment, "", ""},

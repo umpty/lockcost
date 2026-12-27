@@ -55,10 +55,10 @@ func facts(version, build string, internal int) string {
 {"variable": "log_bin", "value": "ON"}
 {"variable": "sql_mode", "value": "STRICT_TRANS_TABLES"}
 {"table": "customers", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 900, "data": 65536, "indexes": 0}
-{"table": ordersTable, "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 9000000, "data": 1610612736, "indexes": 268435456}
+{"table": "orders", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 9000000, "data": 1610612736, "indexes": 268435456}
 {"table": "posts", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 50000, "data": 5242880, "indexes": 0}
 {"stored": "customers", "columns": 2}
-{"stored": ordersTable, "columns": 10}
+{"stored": "orders", "columns": 10}
 {"stored": "posts", "columns": 2}
 {"inside": "shop/customers", "columns": 5, "versions": 0}
 {"inside": "shop/orders", "columns": 13, "versions": 0}
