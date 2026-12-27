@@ -119,6 +119,8 @@ func chains() []proof {
 		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e WITHOUT VALIDATION", also: []string{"e"}},
 		{setup: children, statement: "DELETE FROM p WHERE id = 1", also: []string{"p", "c"}, open: true},
 		{setup: "CREATE TRIGGER g AFTER UPDATE ON p FOR EACH ROW UPDATE t SET total = total + 1", statement: "UPDATE p SET note = 'x' WHERE id = 1", also: []string{"p"}, open: true},
+		{statement: "UPDATE t SET total = 1 WHERE user_id < 3", open: true},
+		{statement: "DELETE FROM t WHERE id = 7"},
 		{setup: "CREATE VIEW v AS SELECT id, total FROM t", statement: "UPDATE v SET total = total + 1"},
 		{late: forgotten, statement: copying, unsized: true},
 		{late: forgotten, statement: "ALTER TABLE t ADD COLUMN extra INT"},

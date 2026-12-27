@@ -70,7 +70,13 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 
 // indexed asks the server whether it sees an index that could find the rows.
 func (l *Lab) indexed(ctx context.Context, statement string) (bool, error) {
-	rows, err := l.mover.QueryContext(ctx, "EXPLAIN "+statement)
+	explain := "EXPLAIN "
+	if !l.Dialect.MariaDB {
+		// Since version 9 the usual form is a tree, which does not list the indexes.
+		explain += "FORMAT=TRADITIONAL "
+	}
+
+	rows, err := l.mover.QueryContext(ctx, explain+statement)
 	if err != nil {
 		return false, err //nolint:wrapcheck // the server says what is wrong with the statement
 	}
@@ -96,7 +102,8 @@ func (l *Lab) indexed(ctx context.Context, statement string) (bool, error) {
 			return false, err //nolint:wrapcheck // text takes any value
 		}
 
-		found = found || at >= 0 && values[at].String != ""
+		// An answer in another form says nothing, and then an index is possible.
+		found = found || at < 0 || values[at].String != ""
 	}
 
 	return found, rows.Err() //nolint:wrapcheck // the server says what is wrong with the statement
