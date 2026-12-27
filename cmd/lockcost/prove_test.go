@@ -194,9 +194,14 @@ func TestProveAnswers(t *testing.T) {
 
 	// Not every server believes statistics that were changed behind its back.
 	for i := range cases {
-		counted := regexp.MustCompile(`"table": "t` + strconv.Itoa(i) + `",.*"rows": ([0-9]+),`).FindStringSubmatch(facts)
-		if cases[i].late != "" && (counted == nil || counted[1] != "0") {
-			t.Logf("t%d still has the right statistics: %v", i, counted)
+		empty := false
+
+		for line := range strings.Lines(facts) {
+			empty = empty || strings.Contains(line, `"table": "t`+strconv.Itoa(i)+`"`) && strings.Contains(line, `"rows": 0`)
+		}
+
+		if cases[i].late != "" && !empty {
+			t.Logf("t%d still has the right statistics", i)
 
 			cases[i].unsized = false
 		}
