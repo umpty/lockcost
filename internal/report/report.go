@@ -10,7 +10,6 @@ import (
 	"unicode"
 
 	"github.com/umpty/lockcost/internal/judge"
-	"github.com/umpty/lockcost/internal/source"
 )
 
 // Report is everything that one check found out.
@@ -24,8 +23,6 @@ type Report struct {
 	Oldest  time.Duration
 	Limit   time.Duration
 	Answers []judge.Answer
-	// Unread are the lines of the migration that are no SQL and not known otherwise.
-	Unread []source.Line
 }
 
 // Findings counts the statements that lock for longer than the limit or fail.
@@ -43,7 +40,7 @@ func (r *Report) Findings() int {
 
 // Open counts what was not judged.
 func (r *Report) Open() int {
-	count := len(r.Unread)
+	count := 0
 
 	for i := range r.Answers {
 		if r.Answers[i].Verdict == judge.Unjudged {
@@ -59,7 +56,6 @@ type document struct {
 	Server     server          `json:"server"`
 	Production *production     `json:"production"`
 	Statements []statement     `json:"statements"`
-	Unread     []unread        `json:"unread"`
 	Findings   int             `json:"findings"`
 	NotJudged  int             `json:"not_judged"`
 	Limit      json.RawMessage `json:"limit_seconds"`
@@ -73,11 +69,6 @@ type server struct {
 type production struct {
 	Version string  `json:"version"`
 	Oldest  float64 `json:"oldest_transaction_seconds"`
-}
-
-type unread struct {
-	Line int    `json:"line"`
-	Text string `json:"text"`
 }
 
 type statement struct {
@@ -130,16 +121,12 @@ func (r *Report) JSON(out io.Writer) error {
 	}
 
 	written := document{
-		Lockcost: 1, Server: server{Name: r.Server, Version: r.Version}, Statements: []statement{}, Unread: []unread{},
+		Lockcost: 1, Server: server{Name: r.Server, Version: r.Version}, Statements: []statement{},
 		Findings: r.Findings(), NotJudged: r.Open(), Limit: limit,
 	}
 
 	if r.Production != "" {
 		written.Production = &production{Version: r.Production, Oldest: r.Oldest.Seconds()}
-	}
-
-	for _, line := range r.Unread {
-		written.Unread = append(written.Unread, unread(line))
 	}
 
 	for i := range r.Answers {

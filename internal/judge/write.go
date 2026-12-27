@@ -100,7 +100,7 @@ func (j *Judge) reach(ctx context.Context, about *subject) (lab.Reach, error) {
 // spread tells which tables a write goes through as a whole.
 func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 	if reach.Refused != nil {
-		answer.Verdict, answer.Reason = Fails, reach.Refused.Error()
+		answer.Verdict, answer.Reason = Fails, answer.Statement.Hide(reach.Refused.Error())
 
 		return
 	}
@@ -116,7 +116,7 @@ func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 	case small && !reach.Triggers:
 		answer.Verdict = Moment
 		answer.Notes = append(answer.Notes, Note{Code: "small", Text: fmt.Sprintf("at most about %d rows, which stay locked until it commits", largest)})
-	case len(answer.Stopped) > 0:
+	case len(answer.Stopped) > 0 && !reach.Indexed:
 		answer.Verdict = WritesWait
 		answer.Unmeasured = "because it is not known how many rows it changes in production"
 		answer.Notes = append(answer.Notes, Note{
@@ -127,8 +127,8 @@ func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 		answer.Verdict = Moment
 		answer.Notes = append(answer.Notes, Note{Code: "one", Text: "finds one row by a unique key"})
 	default:
-		answer.Verdict = Unjudged
-		answer.Reason = "it finds its rows through an index, and how many there are in production is not known"
+		answer.Verdict, answer.Stopped = Unjudged, nil
+		answer.Reason = "an index can find its rows, and how many there are in production is not known"
 		answer.Notes = append(answer.Notes, Note{
 			Code: "explain", Text: "put EXPLAIN in front of it and run that in production: it tells how many, and changes nothing",
 		})

@@ -28,6 +28,14 @@ func New(laboratory *lab.Lab, known *facts.Facts) *Judge {
 // Statement answers for the next statement and then carries it out on the scratch server.
 func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Answer, error) {
 	answer := Answer{Statement: statement, Verdict: Free}
+
+	if statement.System() {
+		answer.Verdict = Unjudged
+		answer.Reason = "it names a database of the server itself, so lockcost did not run it"
+
+		return answer, nil
+	}
+
 	change := statement.Read()
 
 	var err error
@@ -53,7 +61,7 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 
 	if err != nil {
 		answer.Verdict = Unjudged
-		answer.Reason = err.Error()
+		answer.Reason = statement.Hide(err.Error())
 	}
 
 	return answer, nil

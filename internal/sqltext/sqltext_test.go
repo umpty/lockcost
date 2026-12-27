@@ -303,10 +303,60 @@ func TestKnowsWhatBelongsToASchema(t *testing.T) {
 
 	for script, want := range map[string]bool{
 		"CREATE PROCEDURE p() SELECT 1": true, "SET a = 1": true, "SET GLOBAL a = 1": false, "SET PASSWORD = 'x'": false, "GRANT ALL ON a TO b": false,
+		"CREATE DEFINER=`user`@`%` PROCEDURE p() SELECT 1": true, "ALTER USER a IDENTIFIED BY 'x'": false, "DROP USER a": false,
+		"CREATE USER a": false, "CREATE ROLE a": false, "SET PERSIST a = 1": false, "SET @@PERSIST.a = 1": false, "CREATE FUNCTION f RETURNS INT SONAME 'x'": false,
+		"ALTER INSTANCE ROTATE INNODB MASTER KEY": false, "DROP TABLESPACE a": false, "CREATE SERVER table FOREIGN DATA WRAPPER mysql": false,
 	} {
 		if got := split(t, script, mysql())[0].Builds(); got != want {
 			t.Errorf("%s: %t", script, got)
 		}
+	}
+}
+
+func TestSeesTheDatabasesOfTheServer(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]bool{
+		"DELETE FROM mysql.user":                   true,
+		"DROP TABLE `MySQL` . `user`":              true,
+		"/*!40000 DROP DATABASE IF EXISTS mysql*/": true,
+		"USE `mysql`":                              true,
+		"USE mysql":                                true,
+		"RENAME TABLE a TO sys.b":                  true,
+		"UPDATE a SET b = (SELECT 1 FROM performance_schema.threads)": true,
+		"ALTER TABLE a ADD mysql INT":                                 false,
+		"UPDATE a SET b = 'mysql.user'":                               false,
+		"CREATE VIEW a AS SELECT * FROM mysql.user":                   false,
+		"CREATE VIEW sys.a AS SELECT 1":                               true,
+		"SELECT COUNT(*) INTO @a FROM information_schema.tables":      false,
+		"CREATE DEFINER=`a`@`b` PROCEDURE p() DELETE FROM mysql.user": true,
+		"USE mysql2": false,
+	} {
+		if got := split(t, script, mysql())[0].System(); got != want {
+			t.Errorf("%s: %t", script, got)
+		}
+	}
+}
+
+func TestHidesTheValuesOfRowsInMessages(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("private ", 20)
+	write := split(t, "UPDATE a SET b = 'hunter2', c = '"+long+"', d = ''", mysql())[0]
+
+	for message, want := range map[string]string{
+		"Incorrect integer value: 'hunter2' for column 'b'": "Incorrect integer value: '...' for column 'b'",
+		"Incorrect value: '" + long[:64] + "' for column":   "Incorrect value: '...",
+		"Unknown column 'x'": "Unknown column 'x'",
+	} {
+		if got := write.Hide(message); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+
+	change := split(t, "ALTER TABLE a ADD b INT DEFAULT 'x'", mysql())[0]
+	if got := change.Hide("Invalid default value 'x'"); got != "Invalid default value 'x'" {
+		t.Errorf("a definition: %q", got)
 	}
 }
 

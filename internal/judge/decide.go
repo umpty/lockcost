@@ -12,6 +12,12 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
+const (
+	pageBytes = 16 << 10
+	// copies is how often a new table is written: to its place, to the doublewrite buffer and to the log.
+	copies = 3
+)
+
 // sizing says how large the tables are made for a measurement.
 type sizing struct {
 	table sqltext.Name
@@ -140,7 +146,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 
 // waiting lists the tables that writers and that readers wait for, by what the server says and by what was seen.
 func waiting(said *word, last *lab.Run, target string) (writes, reads []string) {
-	writes, reads = stopped(last, lab.Writing, said.least()), stopped(last, lab.Reading, said.least())
+	writes, reads = stopped(last, lab.Writing, said.least(lab.Writing)), stopped(last, lab.Reading, said.least(lab.Reading))
 
 	if said.clauses.Lock == shared || said.clauses.Lock == exclusive {
 		writes = add(writes, target)
@@ -181,33 +187,59 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 		return
 	}
 
-	// Another program on this machine only makes a run slower, so the faster of the two is the better low end.
-	low := math.Inf(1)
-
-	for i := range seen.runs {
-		scale, _ := size.scale(seen.rows[i], seen.bytes[i])
-		low = min(low, seen.runs[i].Took.Seconds()*scale)
-	}
-
 	last := len(seen.runs) - 1
 	_, large := size.scale(seen.rows[last], seen.bytes[last])
 
 	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
 	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
 
-	if answer.Rewrites {
-		// The old table is read, the new one is written to its place, to the doublewrite buffer and to the log.
-		const written = 3
+	if answer.Algorithm == "" && !answer.Rewrites {
+		if seen.last().Took < tellable && span(busy+disk) < time.Second {
+			answer.Verdict, answer.Stopped = Moment, nil
 
-		disk = max(disk, float64(size.real.Data+written*size.real.Bytes())/DiskBytes)
-		answer.Disk = size.real.Bytes()
+			return
+		}
 	} else {
-		// The table is read, after the pages of it that changed in memory were written to the disk.
-		disk = max(disk, float64(size.real.Data+min(size.real.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes)
-		answer.Disk = int64(float64(max(seen.grown, 0)) * large)
+		disk = max(disk, j.whole(answer, &size.real))
 	}
 
-	answer.Time = &Range{Low: span(low * lowEnd), High: span(busy + disk)}
+	answer.Time = &Range{Low: span(seen.fastest(size) * lowEnd), High: span(busy + disk)}
+	answer.Disk = size.disk(answer, float64(seen.grown)*large)
+}
+
+// disk is the space that a change needs: another copy of the table, or as much as was seen on made-up rows.
+func (s *sizing) disk(answer *Answer, grown float64) int64 {
+	if answer.Rewrites {
+		return s.real.Bytes()
+	}
+
+	return int64(max(grown, 0))
+}
+
+// whole is how many seconds the disk needs to go through a table, and to write it anew. Without a word of the server
+// and without a copy, nothing says that a statement does that.
+func (j *Judge) whole(answer *Answer, table *facts.Table) float64 {
+	// In production the table may not be in memory. Then it is read page by page.
+	read := max(float64(table.Data)/DiskBytes, float64(table.Data)/pageBytes/DiskOperations)
+
+	if answer.Rewrites {
+		return read + copies*float64(table.Bytes())/DiskBytes
+	}
+
+	// Before it starts the server writes the pages of the table that changed in memory.
+	return read + float64(min(table.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes
+}
+
+// fastest carries the faster run over. Another program on this machine only makes a run slower.
+func (s *sight) fastest(size *sizing) float64 {
+	low := math.Inf(1)
+
+	for i := range s.runs {
+		scale, _ := size.scale(s.rows[i], s.bytes[i])
+		low = min(low, s.runs[i].Took.Seconds()*scale)
+	}
+
+	return low
 }
 
 // scale is how many times larger the table is in production, by rows or by bytes, the smaller of the two first.

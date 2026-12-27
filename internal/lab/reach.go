@@ -2,6 +2,7 @@ package lab
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -20,7 +21,9 @@ type Reach struct {
 	Shares map[sqltext.Name]float64
 	// Triggers says that more happens than the statement tells.
 	Triggers bool
-	Refused  error
+	// Indexed says that an index could find the rows, so that the values in production decide how many it reads.
+	Indexed bool
+	Refused error
 }
 
 // Reach runs a write in a transaction, looks at the rows that are locked, and takes it back.
@@ -32,6 +35,13 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 	}
 
 	defer func() { _ = each(context.WithoutCancel(ctx), l.mover, "ROLLBACK") }() //nolint:errcheck // the tables are thrown away next
+
+	var err error
+	if reach.Indexed, err = l.indexed(ctx, statement); err != nil {
+		reach.Refused = err
+
+		return reach, ctx.Err() //nolint:wrapcheck // the caller knows its own context
+	}
 
 	if _, err := l.mover.ExecContext(ctx, statement); err != nil {
 		reach.Refused = err
@@ -57,6 +67,40 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 	}
 
 	return reach, nil
+}
+
+// indexed asks the server whether it sees an index that could find the rows.
+func (l *Lab) indexed(ctx context.Context, statement string) (bool, error) {
+	rows, err := l.mover.QueryContext(ctx, "EXPLAIN "+statement)
+	if err != nil {
+		return false, err //nolint:wrapcheck // the server says what is wrong with the statement
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	columns, err := rows.Columns()
+	if err != nil {
+		return false, err //nolint:wrapcheck // it cannot fail while the rows are open
+	}
+
+	at := slices.Index(columns, "possible_keys")
+	values, into := make([]sql.NullString, len(columns)), make([]any, len(columns))
+
+	for i := range values {
+		into[i] = &values[i]
+	}
+
+	found := false
+
+	for rows.Next() {
+		if err := rows.Scan(into...); err != nil {
+			return false, err //nolint:wrapcheck // text takes any value
+		}
+
+		found = found || at >= 0 && values[at].String != ""
+	}
+
+	return found, rows.Err() //nolint:wrapcheck // the server says what is wrong with the statement
 }
 
 // locked returns the part of the rows that another session cannot lock.

@@ -254,10 +254,6 @@ func guard(answer *judge.Answer) string {
 func (p *printer) foot(r *Report) {
 	p.out.WriteString("\n")
 
-	for _, line := range r.Unread {
-		fmt.Fprintf(&p.out, "%s line %d is not SQL: %s\n", p.paint("33", "NOT READ"), line.Line, cut(Visible(line.Text)))
-	}
-
 	waiting := slices.ContainsFunc(r.Answers, func(a judge.Answer) bool { return len(a.Waits) > 0 })
 	if waiting {
 		p.out.WriteString("A statement that waits keeps every later query on those tables waiting too. " +

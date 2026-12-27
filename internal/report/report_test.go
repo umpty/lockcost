@@ -10,7 +10,6 @@ import (
 	"github.com/umpty/lockcost/internal/judge"
 	"github.com/umpty/lockcost/internal/lab"
 	"github.com/umpty/lockcost/internal/report"
-	"github.com/umpty/lockcost/internal/source"
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
@@ -48,7 +47,7 @@ func locked(t *testing.T) *report.Report {
 				Waits: []lab.Wait{{Table: orders, Writes: true}}, Guard: "ALTER TABLE orders ADD COLUMN x INT, ALGORITHM=INSTANT",
 			},
 			{Statement: statement(t, "ALTER TABLE gone ADD x INT"), Verdict: judge.Fails, Reason: "Table 'shop.gone' doesn't exist"},
-			{Statement: statement(t, "GRANT ALL ON *.* TO a"), Verdict: judge.Unjudged, Reason: "lockcost does not know this kind of statement and did not run it"},
+			{Statement: statement(t, "GRANT ALL ON *.* TO `a\x1b[31mred`"), Verdict: judge.Unjudged, Reason: "lockcost does not know this kind of statement and did not run it"},
 			{Statement: statement(t, "CREATE TABLE fresh (id INT)"), Verdict: judge.Free},
 			{Statement: statement(t, "OPTIMIZE TABLE orders"), Verdict: judge.Online, Unmeasured: "because the size is not known"},
 			{
@@ -56,7 +55,6 @@ func locked(t *testing.T) *report.Report {
 				Time: &judge.Range{Low: time.Millisecond, High: 2 * time.Millisecond},
 			},
 		},
-		Unread: []source.Line{{Line: 9, Text: "echo \x1b[31mred"}},
 	}
 }
 
@@ -87,9 +85,8 @@ func TestWritesTheReportForPeople(t *testing.T) {
 		"ok         locks no table that was there before\n",
 		"time       not known, because the size is not known\n",
 		"ok         short: reads and writes of orders stand still\n",
-		`NOT READ line 9 is not SQL: echo \u{1b}[31mred` + "\n",
 		"A transaction was open for 3 min when production was asked\n",
-		"7 statements, 2 that lock for longer than 1s or fail, 2 not judged\n",
+		"7 statements, 2 that lock for longer than 1s or fail, 1 not judged\n",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in\n%s", want, out.String())
@@ -132,13 +129,12 @@ func TestWritesTheReportForPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if document["findings"] != 2.0 || document["not_judged"] != 2.0 || document["limit_seconds"] != 1.0 {
+	if document["findings"] != 2.0 || document["not_judged"] != 1.0 || document["limit_seconds"] != 1.0 {
 		t.Errorf("counts in %s", out.String())
 	}
 
 	for _, want := range []string{
 		`"verdict": "writes wait"`, `"low": 40`, `"high": 600`, `"oldest_transaction_seconds": 180`, `"writes_only": true`, `"disk_bytes": 5368709120`,
-		`"line": 9`,
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %s in\n%s", want, out.String())
@@ -173,7 +169,7 @@ func TestCountsOneAsOne(t *testing.T) {
 	var out strings.Builder
 
 	found := locked(t)
-	found.Answers, found.Unread = found.Answers[:1], nil
+	found.Answers = found.Answers[:1]
 
 	if err := found.Text(&out, false); err != nil || !strings.HasSuffix(out.String(), "\n1 statement, 1 that locks for longer than 1s or fails\n") {
 		t.Errorf("%v:\n%s", err, out.String())

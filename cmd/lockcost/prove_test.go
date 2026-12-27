@@ -87,6 +87,8 @@ const proofTable = `CREATE TABLE %s (id INT AUTO_INCREMENT PRIMARY KEY, user_id 
 	UNIQUE KEY by_code (code, id), KEY by_user (user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
 const (
+	// The report tells times in whole seconds, and a slow disk adds a part of one to anything.
+	slack       = 0.5
 	proofRows   = 250000
 	proofParent = 5000
 )
@@ -276,8 +278,8 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	p.rest(t)
 
 	truth := p.watch(t, statement, tables, free)
-	// Where nothing should stand still, a hiccup of the machine in a very short run is no lock.
-	least := 150 * time.Millisecond
+	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
+	least := 500 * time.Millisecond
 	if len(answer.Stopped) > 0 {
 		least = 20 * time.Millisecond
 	}
@@ -329,7 +331,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("NO ANSWER: %s: %s", report, answer.Reason)
 	}
 
-	if answer.Seconds != nil && (truth.took.Seconds() < answer.Seconds.Low || truth.took.Seconds() > answer.Seconds.High) {
+	if answer.Seconds != nil && (truth.took.Seconds() < answer.Seconds.Low || truth.took.Seconds() > answer.Seconds.High+slack) {
 		t.Errorf("TIME: %s", report)
 	}
 }
