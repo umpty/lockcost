@@ -42,7 +42,7 @@ MySQL 8.4.13 on mysql:8.4.13, the version of production
 
 2  ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL  line 2
    LOCKS      writes to orders stand still, reads go on (COPY, the table is written anew)
-   time       51 s to 10 min (here 1 s for 500,812 rows, 68 MB)
+   time       55 s to 12 min (here 1 s for 500,812 rows, 68 MB)
    because    ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. LOCK=NONE is not supported. Reason: COPY algorithm requires a lock
    waits for  each open transaction that used orders
    needs      10.5 GB of free disk until it is done
@@ -83,7 +83,7 @@ lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
 
 ### What to know
 
-- The time is an estimate. The low end is the speed of your machine, the high end that of a common cloud volume, 3,000 operations and 125 MB a second. Other work on production makes it longer.
+- The time is an estimate. The low end is the speed of your machine, the high end that of a common cloud volume, 3,000 operations and 125 MB a second, with a table that is not in memory. Other work on production makes it longer.
 - It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
 - It does not judge Aurora, Galera clusters and engines other than InnoDB.
 

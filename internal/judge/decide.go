@@ -12,6 +12,12 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
+const (
+	pageBytes = 16 << 10
+	// copies is how often a new table is written: to its place, to the doublewrite buffer and to the log.
+	copies = 3
+)
+
 // sizing says how large the tables are made for a measurement.
 type sizing struct {
 	table sqltext.Name
@@ -193,19 +199,19 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 	_, large := size.scale(seen.rows[last], seen.bytes[last])
 
 	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
-	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
+	// In production the table may not be in memory. Then it is read page by page.
+	read := max(float64(size.real.Data)/DiskBytes, float64(size.real.Data)/pageBytes/DiskOperations)
+
+	// Before it starts the server writes the pages of the table that changed in memory.
+	written := float64(min(size.real.Bytes(), max(j.buffer(), leastBuffer))) / DiskBytes
+	answer.Disk = int64(float64(max(seen.grown, 0)) * large)
 
 	if answer.Rewrites {
-		// The old table is read, the new one is written to its place, to the doublewrite buffer and to the log.
-		const written = 3
-
-		disk = max(disk, float64(size.real.Data+written*size.real.Bytes())/DiskBytes)
+		written = copies * float64(size.real.Bytes()) / DiskBytes
 		answer.Disk = size.real.Bytes()
-	} else {
-		// The table is read, after the pages of it that changed in memory were written to the disk.
-		disk = max(disk, float64(size.real.Data+min(size.real.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes)
-		answer.Disk = int64(float64(max(seen.grown, 0)) * large)
 	}
+
+	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes, read+written)
 
 	answer.Time = &Range{Low: span(low * lowEnd), High: span(busy + disk)}
 }
