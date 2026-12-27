@@ -87,6 +87,27 @@ func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
 	}
 }
 
+func TestSeesGrowthByTheDifference(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	for name, test := range map[string]struct {
+		small, large time.Duration
+		want         bool
+	}{
+		"only a definition":          {6 * ms, 9 * ms, false},
+		"slow and only a definition": {60 * ms, 70 * ms, false},
+		"less than twice as long":    {60 * ms, 110 * ms, true},
+		"long":                       {260 * ms, 260 * ms, true},
+		"a hiccup at the start":      {90 * ms, 10 * ms, false},
+	} {
+		if got := took(test.small, test.large, 0, 0).grows(); got != test.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
 func TestSeesWhenTheServerTakesAnotherWay(t *testing.T) {
 	t.Parallel()
 

@@ -30,14 +30,14 @@ const (
 	mostTables  = 32
 	mostRows    = 2000000
 
-	// steady is the time that a run may take more on a larger table without counting as growth.
-	steady       = 20 * time.Millisecond
-	steadyFactor = 2
-	repeats      = 2
-	brief        = 250 * time.Millisecond
-	tellable     = 100 * time.Millisecond
-	half         = 2
-	enough       = 60 * time.Second
+	// steady is the time that a run may take more on a table with four times the rows without counting as growth.
+	// No disk or memory gets 48 MB through in less, so what stays within it does not go through the table.
+	steady   = 20 * time.Millisecond
+	repeats  = 3
+	brief    = 250 * time.Millisecond
+	tellable = 100 * time.Millisecond
+	half     = 2
+	enough   = 60 * time.Second
 
 	mostGrowth = 0.2
 	lowEnd     = 0.4
@@ -249,7 +249,7 @@ func (s *sight) grows() bool {
 
 	small, large := s.runs[0].Took, s.runs[len(s.runs)-1].Took
 
-	return large > brief || large > time.Duration(float64(small)*steadyFactor)+steady
+	return large > brief || large-small > steady
 }
 
 // measure runs the statement on made-up rows, in two sizes, while others read and write.
@@ -287,6 +287,10 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 
 // confirm repeats a short run that took longer on more rows. Growth is there each time, and a hiccup is not.
 func (j *Judge) confirm(ctx context.Context, about *subject, size *sizing, seen *sight) error {
+	if err := j.restart(ctx, about, size, seen); err != nil {
+		return err
+	}
+
 	for range repeats {
 		last := seen.last()
 		if !seen.grows() || last.Took > brief || last.Rebuilt || last.Copied > 0 {
@@ -331,6 +335,22 @@ type trial struct {
 	run   lab.Run
 	rows  int64
 	bytes int64
+}
+
+// restart repeats the first run when it took longest, because a hiccup there would hide the growth.
+func (j *Judge) restart(ctx context.Context, about *subject, size *sizing, seen *sight) error {
+	if len(seen.runs) <= 1 || seen.runs[0].Took <= seen.last().Took {
+		return nil
+	}
+
+	first, err := j.once(ctx, about, size, size.rows[0])
+	if err != nil {
+		return err
+	}
+
+	seen.runs[0].Took = min(seen.runs[0].Took, first.run.Took)
+
+	return nil
 }
 
 func (s *sight) replace(once *trial) {

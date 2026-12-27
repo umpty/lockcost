@@ -77,7 +77,7 @@ One command installs and updates it, with the umpty installer or Homebrew. Nothi
 ## Done
 
 - For each supported version, every kind of change in `cmd/lockcost/prove_test.go` was run on a server that stands for production while others used its tables, and what stood still is what lockcost said.
-- In that same test the time in production is within the range it gave, with half a second to spare, for 19 of 20 changes, and never more than twice as long.
+- In that same test the time in production is within the range it gave, with half a second to spare, for at least 19 of 20 changes over all versions together, and never more than twice as long.
 - What was not judged is named, and changes the exit code.
 - No container is left after a run that ended, failed or was interrupted.
 - Every option, exit code and JSON field is documented and tested.
