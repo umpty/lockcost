@@ -405,6 +405,47 @@ func TestRecognizesWhatAKilledRunLeft(t *testing.T) {
 	}
 }
 
+func TestRefusesAServerThatOthersNeed(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, "mariadb:11.8.10", "--performance-schema=ON", "--log-bin", "--server-id=1")
+	migration := save(t, t.TempDir(), "migration.sql", "DROP TABLE t;\n")
+	refused := func(user, reason string) {
+		_, problems, code := program(t, []string{password}, checks, serverOption, "mysql://"+user+"@"+made.address, migration)
+		if code != 3 || !strings.Contains(problems, reason) {
+			t.Errorf("as %s: exit %d: %s", user, code, problems)
+		}
+	}
+
+	docker(t, "exec", "--detach", setting, "MYSQL_PWD=lab", made.name, "sh", "-c",
+		"exec mariadb-binlog -uroot -h127.0.0.1 --read-from-remote-server --stop-never --raw --result-file=/tmp/x $(basename $(ls /var/lib/mysql/*-bin.0* | head -1))")
+
+	followers := "SELECT COUNT(*) FROM information_schema.processlist WHERE command LIKE 'Binlog Dump%'"
+	for started := time.Now(); time.Since(started) < time.Minute; time.Sleep(100 * time.Millisecond) {
+		if made.count(t, followers) > 0 {
+			break
+		}
+	}
+
+	refused("root", "other servers follow this one")
+
+	for _, statement := range []string{
+		"CREATE DATABASE secret", "CREATE TABLE secret.precious (id INT)", "CREATE USER limited IDENTIFIED BY 'lab'",
+		"GRANT PROCESS ON *.* TO limited", "GRANT SELECT, UPDATE ON performance_schema.* TO limited",
+	} {
+		_, err := made.db.ExecContext(t.Context(), statement)
+		check(t, err)
+	}
+
+	refused("limited", "at least one that this user may not see")
+	refused("root", "a scratch server has to be empty: secret")
+
+	if left := made.count(t, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name LIKE 'lockcost%'"); left != 0 {
+		t.Errorf("%d databases are left", left)
+	}
+}
+
 func TestPutsBackWhatItSwitchedOn(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
