@@ -190,7 +190,7 @@ func (l *Lab) json(ctx context.Context, name sqltext.Name, shape *Shape) error {
 
 	for i, read := range shape.columns {
 		if strings.Contains(create, "json_valid("+sqltext.Quote(read.name)+")") {
-			shape.columns[i].kind = "json"
+			shape.columns[i].kind = kindJSON
 		}
 	}
 
@@ -213,7 +213,7 @@ type Filling struct {
 }
 
 // Fill makes rows and returns how many the table took.
-func (l *Lab) Fill(ctx context.Context, filling Filling) (int64, error) {
+func (l *Lab) Fill(ctx context.Context, filling *Filling) (int64, error) {
 	if err := l.count(ctx, filling.Rows); err != nil {
 		return 0, err
 	}
@@ -279,7 +279,7 @@ func (l *Lab) count(ctx context.Context, upTo int64) error {
 	return nil
 }
 
-func (f Filling) expressions() (columns, values []string, err error) {
+func (f *Filling) expressions() (columns, values []string, err error) {
 	lengths := f.lengths()
 
 	for _, read := range f.Shape.columns {
@@ -287,7 +287,7 @@ func (f Filling) expressions() (columns, values []string, err error) {
 			continue
 		}
 
-		value, err := f.expression(read, lengths[read.name])
+		value, err := f.expression(&read, lengths[read.name])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -303,7 +303,7 @@ func (f Filling) expressions() (columns, values []string, err error) {
 	return columns, values, nil
 }
 
-func (f Filling) expression(read column, length int64) (string, error) {
+func (f *Filling) expression(read *column, length int64) (string, error) {
 	source := number{n: "n", salt: read.name, unique: f.unique(read.name), ordered: read.name == f.Shape.primary}
 
 	found, refers := f.Shape.parents[read.name]
@@ -320,7 +320,7 @@ func (f Filling) expression(read column, length int64) (string, error) {
 		}
 
 		if at := slices.IndexFunc(shape.columns, func(c column) bool { return strings.EqualFold(c.name, found.column) }); at >= 0 {
-			target := Filling{Table: found.table, Shape: shape, Shapes: map[sqltext.Name]*Shape{}}
+			target := &Filling{Table: found.table, Shape: shape, Shapes: map[sqltext.Name]*Shape{}}
 			referred := shape.columns[at]
 
 			return referred.value(number{n: pick, salt: referred.name, unique: target.unique(referred.name), ordered: referred.name == shape.primary},
@@ -330,19 +330,21 @@ func (f Filling) expression(read column, length int64) (string, error) {
 
 	if f.After != nil {
 		if at := slices.IndexFunc(f.After.columns, func(c column) bool { return strings.EqualFold(c.name, read.name) }); at >= 0 {
-			read, length = read.fitting(f.After.columns[at], length)
+			fitted, fits := read.fitting(&f.After.columns[at], length)
+
+			return fitted.value(source, fits)
 		}
 	}
 
 	return read.value(source, length)
 }
 
-func (f Filling) unique(name string) bool {
+func (f *Filling) unique(name string) bool {
 	return slices.Contains(f.Shape.unique, name) || f.After != nil && slices.Contains(f.After.unique, name)
 }
 
 // lengths spreads the bytes of a row over the columns that can be of any length.
-func (f Filling) lengths() map[string]int64 {
+func (f *Filling) lengths() map[string]int64 {
 	lengths := map[string]int64{}
 	left := f.RowBytes - overhead
 

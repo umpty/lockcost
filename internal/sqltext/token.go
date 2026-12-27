@@ -4,6 +4,7 @@ package sqltext
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -50,6 +51,11 @@ func (t token) is(words ...string) bool {
 	return false
 }
 
+// constant reports whether the token is a value and not the name of something.
+func (t token) constant() bool {
+	return t.kind == text || t.kind == word && t.value[0] >= '0' && t.value[0] <= '9'
+}
+
 const (
 	shortVersion = 5
 	longVersion  = 6
@@ -57,7 +63,7 @@ const (
 	mysqlOnlyEnd = 99999
 )
 
-type lexer struct {
+type scanner struct {
 	source    string
 	delimiter string
 	at        int
@@ -67,7 +73,7 @@ type lexer struct {
 }
 
 // next returns the following token. It returns false at the end of the text and at the delimiter.
-func (l *lexer) next() (token, bool, error) {
+func (l *scanner) next() (token, bool, error) {
 	for l.at < len(l.source) {
 		rest := l.source[l.at:]
 
@@ -95,7 +101,7 @@ func (l *lexer) next() (token, bool, error) {
 }
 
 // skip moves over blanks and comments.
-func (l *lexer) skip(rest string) (bool, error) {
+func (l *scanner) skip(rest string) (bool, error) {
 	switch {
 	case blank(rest[0]):
 		l.at++
@@ -120,7 +126,7 @@ func (l *lexer) skip(rest string) (bool, error) {
 }
 
 // comment steps into an executable comment that the server would run, and over any other.
-func (l *lexer) comment(rest string) error {
+func (l *scanner) comment(rest string) error {
 	mark := len("/*!")
 	marked := strings.HasPrefix(rest, "/*!")
 
@@ -143,12 +149,12 @@ func (l *lexer) comment(rest string) error {
 		return fmt.Errorf("%w to a comment", ErrOpen)
 	}
 
-	l.at += 2 + end + len("*/")
+	l.at += len("/*") + end + len("*/")
 
 	return nil
 }
 
-func (l *lexer) runs(version int, mark string) bool {
+func (l *scanner) runs(version int, mark string) bool {
 	if l.dialect.MariaDB && mark == "/*!" && version >= mysqlOnly && version <= mysqlOnlyEnd {
 		return false
 	}
@@ -165,14 +171,12 @@ func number(rest string) (value, digits int) {
 		return 0, 0
 	}
 
-	for _, digit := range rest[:digits] {
-		value = value*10 + int(digit-'0')
-	}
+	value, _ = strconv.Atoi(rest[:digits]) //nolint:errcheck // these are at most six digits
 
 	return value, digits
 }
 
-func (l *lexer) read(rest string) (token, error) {
+func (l *scanner) read(rest string) (token, error) {
 	start := l.at
 
 	switch first := rest[0]; {
@@ -196,7 +200,7 @@ func (l *lexer) read(rest string) (token, error) {
 	}
 }
 
-func (l *lexer) quoted(rest string, as kind) (token, error) {
+func (l *scanner) quoted(rest string, as kind) (token, error) {
 	quote := rest[0]
 
 	var value strings.Builder

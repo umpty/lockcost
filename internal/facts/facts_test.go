@@ -2,15 +2,19 @@ package facts_test
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/umpty/lockcost/internal/facts"
+	"github.com/umpty/lockcost/internal/lab"
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
 const start = `{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n"
+
+const mode = "sql_mode"
 
 const end = `{"end": 1}` + "\n"
 
@@ -43,29 +47,41 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 {"replicas": 2}
 `+end)
 
-	table := known.Tables["orders"]
-	if table.Rows != 1000 || table.Bytes() != 5120 || !table.Hidden.DocumentID || table.Hidden.Versions != 4 || table.Hidden.Stored != 3 {
-		t.Errorf("orders = %+v", table)
+	hidden := lab.Hidden{RowFormat: "Dynamic", DocumentID: true, Versions: 4, Stored: 3}
+	want := &facts.Facts{
+		Version: "8.4.13", Build: "MySQL Community Server - GPL", Schema: "shop", Oldest: 75 * time.Second, Replicas: 2,
+		Settings: map[string]string{
+			"log_bin": "ON", "innodb_buffer_pool_size": "134217728", "innodb_online_alter_log_max_size": "1048576", mode: "STRICT_TRANS_TABLES",
+		},
+		Tables: map[string]facts.Table{"orders": {Rows: 1000, Data: 4096, Indexes: 1024, Engine: "InnoDB", Hidden: hidden}},
 	}
 
-	if _, view := known.Tables["totals"]; view {
-		t.Error("a view counts as a table")
+	if !reflect.DeepEqual(known, want) {
+		t.Errorf("got  %+v\nwant %+v", known, want)
 	}
 
-	if known.Oldest != 75*time.Second || known.Replicas != 2 || !known.Logged() || known.Galera() {
-		t.Errorf("facts = %+v", known)
+	if got := known.Hidden()[sqltext.Name{Schema: "shop", Table: "orders"}]; got != hidden {
+		t.Errorf("hidden = %+v", got)
+	}
+}
+
+func TestKnowsTheSettingsThatMatter(t *testing.T) {
+	t.Parallel()
+
+	known := &facts.Facts{Settings: map[string]string{
+		"log_bin": "1", "wsrep_on": "OFF", "innodb_buffer_pool_size": "134217728", "innodb_online_alter_log_max_size": "many", mode: "ANSI",
+	}}
+
+	if !known.Logged() || known.Galera() {
+		t.Errorf("logged %t, Galera %t", known.Logged(), known.Galera())
 	}
 
-	if known.Buffer() != 128<<20 || known.LogSize() != 1<<20 {
+	if known.Buffer() != 128<<20 || known.LogSize() != 0 {
 		t.Errorf("buffer %d, log %d", known.Buffer(), known.LogSize())
 	}
 
-	if settings := known.ServerSettings(); len(settings) != 1 || settings["sql_mode"] != "STRICT_TRANS_TABLES" {
-		t.Errorf("settings = %v", settings)
-	}
-
-	if hidden := known.Hidden()[sqltext.Name{Schema: "shop", Table: "orders"}]; hidden != table.Hidden {
-		t.Errorf("hidden = %+v", hidden)
+	if got := known.ServerSettings(); !reflect.DeepEqual(got, map[string]string{mode: "ANSI"}) {
+		t.Errorf("settings = %v", got)
 	}
 }
 

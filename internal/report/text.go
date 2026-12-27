@@ -19,6 +19,8 @@ const (
 	minute    = 60
 	patience  = 90
 	hours     = 48
+	day       = 24
+	group     = 3
 )
 
 type printer struct {
@@ -41,12 +43,12 @@ func (p *printer) row(name, text string) {
 }
 
 // Text writes the report for people.
-func (r Report) Text(out io.Writer, color bool) error {
+func (r *Report) Text(out io.Writer, color bool) error {
 	printer := &printer{color: color}
 	printer.head(r)
 
-	for i, answer := range r.Answers {
-		printer.answer(i+1, answer, r.Limit)
+	for i := range r.Answers {
+		printer.answer(i+1, &r.Answers[i], r.Limit)
 	}
 
 	printer.foot(r)
@@ -58,7 +60,7 @@ func (r Report) Text(out io.Writer, color bool) error {
 	return nil
 }
 
-func (p *printer) head(r Report) {
+func (p *printer) head(r *Report) {
 	name := "MySQL "
 	if strings.Contains(r.Version, "MariaDB") {
 		name = "MariaDB "
@@ -74,7 +76,7 @@ func (p *printer) head(r Report) {
 	}
 }
 
-func (p *printer) answer(number int, answer judge.Answer, limit time.Duration) {
+func (p *printer) answer(number int, answer *judge.Answer, limit time.Duration) {
 	fmt.Fprintf(&p.out, "\n%s  %s  %s\n", p.paint("1", strconv.Itoa(number)), p.paint("1", cut(Visible(answer.Statement.OneLine()))),
 		p.paint("2", "line "+strconv.Itoa(answer.Statement.Line)))
 
@@ -114,19 +116,10 @@ func cut(text string) string {
 	return string(letters[:longest-len("...")]) + "..."
 }
 
-func headline(answer judge.Answer, limit time.Duration) (word, code, text string) {
+func headline(answer *judge.Answer, limit time.Duration) (word, code, text string) {
 	const good, bad, unsure = "32", "1;31", "33"
 
-	how := answer.Algorithm
-	if answer.Rewrites {
-		how = strings.TrimPrefix(how+", ", ", ") + "the table is written anew"
-	}
-
-	if how != "" {
-		how = " (" + how + ")"
-	}
-
-	stopped := strings.Join(answer.Stopped, " and ")
+	how, stopped := manner(answer), strings.Join(answer.Stopped, " and ")
 
 	switch answer.Verdict {
 	case judge.Free:
@@ -152,7 +145,21 @@ func headline(answer judge.Answer, limit time.Duration) (word, code, text string
 	return "LOCKS", bad, text
 }
 
-func size(answer judge.Answer) string {
+// manner tells between brackets how the server does it.
+func manner(answer *judge.Answer) string {
+	how := answer.Algorithm
+	if answer.Rewrites {
+		how = strings.TrimPrefix(how+", ", ", ") + "the table is written anew"
+	}
+
+	if how == "" {
+		return ""
+	}
+
+	return " (" + how + ")"
+}
+
+func size(answer *judge.Answer) string {
 	if len(answer.Measured) == 0 {
 		return ""
 	}
@@ -162,8 +169,8 @@ func size(answer judge.Answer) string {
 	return fmt.Sprintf(" (here %s for %s rows, %s)", span(last.Took), thousands(last.Rows), judge.Bytes(last.Bytes))
 }
 
-func between(time judge.Range) string {
-	low, high := span(time.Low), span(time.High)
+func between(took judge.Range) string {
+	low, high := span(took.Low), span(took.High)
 	if low == high {
 		return low
 	}
@@ -185,48 +192,48 @@ func span(length time.Duration) string {
 	case seconds < hours*minute*minute:
 		return fmt.Sprintf("%.0f hours", seconds/minute/minute)
 	default:
-		return fmt.Sprintf("%.0f days", seconds/minute/minute/(hours/2))
+		return fmt.Sprintf("%.0f days", seconds/minute/minute/day)
 	}
 }
 
 func thousands(number int64) string {
 	digits := strconv.FormatInt(number, 10)
 
-	for at := len(digits) - 3; at > 0; at -= 3 {
+	for at := len(digits) - group; at > 0; at -= group {
 		digits = digits[:at] + "," + digits[at:]
 	}
 
 	return digits
 }
 
-func waits(answer judge.Answer) string {
-	var any, writes []string
+func waits(answer *judge.Answer) string {
+	var users, writers []string
 
 	for _, wait := range answer.Waits {
 		if wait.Writes {
-			writes = append(writes, wait.Table.Table)
+			writers = append(writers, wait.Table.Table)
 		} else {
-			any = append(any, wait.Table.Table)
+			users = append(users, wait.Table.Table)
 		}
 	}
 
-	slices.Sort(any)
-	slices.Sort(writes)
+	slices.Sort(users)
+	slices.Sort(writers)
 
 	var parts []string
-	if len(any) > 0 {
-		parts = append(parts, "each open transaction that used "+strings.Join(any, " or "))
+	if len(users) > 0 {
+		parts = append(parts, "each open transaction that used "+strings.Join(users, " or "))
 	}
 
-	if len(writes) > 0 {
-		parts = append(parts, "each open transaction that wrote "+strings.Join(writes, " or "))
+	if len(writers) > 0 {
+		parts = append(parts, "each open transaction that wrote "+strings.Join(writers, " or "))
 	}
 
 	return strings.Join(parts, ", and ")
 }
 
 // guard returns the statement to run instead, on one line, or the words to add to it.
-func guard(answer judge.Answer) string {
+func guard(answer *judge.Answer) string {
 	if answer.Guard == "" || answer.Finding(0) {
 		return ""
 	}
@@ -244,7 +251,7 @@ func guard(answer judge.Answer) string {
 	return line
 }
 
-func (p *printer) foot(r Report) {
+func (p *printer) foot(r *Report) {
 	p.out.WriteString("\n")
 
 	for _, line := range r.Unread {
@@ -264,7 +271,7 @@ func (p *printer) foot(r Report) {
 	fmt.Fprintf(&p.out, "%s\n", summary(r))
 }
 
-func summary(r Report) string {
+func summary(r *Report) string {
 	parts := []string{count(len(r.Answers), "statement")}
 
 	if findings := r.Findings(); findings > 0 {

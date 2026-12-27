@@ -86,7 +86,7 @@ type Answer struct {
 }
 
 // Finding reports whether the statement stops others for longer than the limit, or fails.
-func (a Answer) Finding(limit time.Duration) bool {
+func (a *Answer) Finding(limit time.Duration) bool {
 	switch a.Verdict {
 	case Fails:
 		return true

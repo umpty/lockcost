@@ -42,6 +42,10 @@ const (
 	stopLimit    = 30 * time.Second
 	passwordSize = 24
 	logLines     = "5"
+	versionParts = 3
+	versionStep  = 100
+	system       = "mysql"
+	setting      = "--env"
 	helperSchema = "lockcost"
 
 	oldestMySQL   = 50700
@@ -107,7 +111,7 @@ func parse(server string) (address *url.URL, isAddress bool, err error) {
 	}
 
 	address, err = url.Parse(server)
-	if err != nil || address.Scheme != "mysql" && address.Scheme != "mysqls" || address.Hostname() == "" || address.User.Username() == "" {
+	if err != nil || address.Scheme != system && address.Scheme != "mysqls" || address.Hostname() == "" || address.User.Username() == "" {
 		return nil, false, ErrServer
 	}
 
@@ -137,7 +141,7 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 	password := rand.Text()[:passwordSize]
 	arguments := []string{
 		"run", "--detach", "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
-		"--env", "MYSQL_ROOT_PASSWORD", "--env", "MARIADB_ROOT_PASSWORD", "--env", "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
+		setting, "MYSQL_ROOT_PASSWORD", setting, "MARIADB_ROOT_PASSWORD", setting, "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
 		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",
 	}
@@ -146,7 +150,7 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 		arguments = append(arguments, "--loose-"+strings.ReplaceAll(name, "_", "-")+"="+options.Settings[name])
 	}
 
-	run := exec.CommandContext(ctx, "docker", arguments...)
+	run := docker(ctx, arguments...)
 	run.Env = append(os.Environ(), "MYSQL_ROOT_PASSWORD="+password, "MARIADB_ROOT_PASSWORD="+password, "MYSQL_ROOT_HOST=%")
 
 	container, err := output(run)
@@ -156,25 +160,25 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 
 	s.container, s.Own = container, true
 
-	port, err := output(exec.CommandContext(ctx, "docker", "port", container, "3306/tcp"))
+	port, err := output(docker(ctx, "port", container, "3306/tcp"))
 	if err != nil {
 		return nil, s.died(ctx)
 	}
 
 	first, _, _ := strings.Cut(port, "\n")
 
-	return &url.URL{Scheme: "mysql", User: url.UserPassword("root", password), Host: first}, nil
+	return &url.URL{Scheme: system, User: url.UserPassword("root", password), Host: first}, nil
 }
 
 // sweep removes what a run left behind that was killed. Its container ended by itself.
 func sweep(ctx context.Context) error {
-	left, err := output(exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet", "--filter", "label="+label, "--filter", "status=exited"))
+	left, err := output(docker(ctx, "ps", "--all", "--quiet", "--filter", "label="+label, "--filter", "status=exited"))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrStart, err)
 	}
 
-	for _, container := range strings.Fields(left) {
-		_, _ = output(exec.CommandContext(ctx, "docker", "rm", "--volumes", container)) //nolint:errcheck // another run may have removed it first
+	for container := range strings.FieldsSeq(left) {
+		_, _ = output(docker(ctx, "rm", "--volumes", container)) //nolint:errcheck // another run may have removed it first
 	}
 
 	return nil
@@ -190,6 +194,10 @@ func keys(settings map[string]string) func(func(string) bool) {
 	}
 }
 
+func docker(ctx context.Context, arguments ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "docker", arguments...) //nolint:gosec // nothing in the arguments is read by a shell or as an option
+}
+
 func output(command *exec.Cmd) (string, error) {
 	var problem strings.Builder
 
@@ -197,17 +205,28 @@ func output(command *exec.Cmd) (string, error) {
 
 	out, err := command.Output()
 	if err != nil {
-		lines := strings.Split(strings.TrimSpace(problem.String()), "\n")
-
-		return "", fmt.Errorf("%w: %s", err, lines[max(0, len(lines)-2)])
+		return "", fmt.Errorf("%w: %s", err, complaint(problem.String()))
 	}
 
 	return strings.TrimSpace(string(out)), nil
 }
 
+// complaint returns the last line of docker that is not its advice.
+func complaint(said string) string {
+	last := ""
+
+	for line := range strings.Lines(said) {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "Run 'docker") {
+			last = line
+		}
+	}
+
+	return last
+}
+
 // died tells why the server in a container does not answer.
 func (s *Server) died(ctx context.Context) error {
-	logs, err := exec.CommandContext(ctx, "docker", "logs", "--tail", logLines, s.container).CombinedOutput()
+	logs, err := docker(ctx, "logs", "--tail", logLines, s.container).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w, and its log cannot be read: %w", ErrStart, err)
 	}
@@ -234,9 +253,12 @@ func (s *Server) connect(ctx context.Context, address *url.URL) error {
 
 	s.pool = sql.OpenDB(connector)
 
-	started := time.Now()
+	return s.answers(ctx)
+}
 
-	for {
+// answers waits until the server does, as long as its container runs.
+func (s *Server) answers(ctx context.Context) error {
+	for started := time.Now(); ; time.Sleep(retryEvery) {
 		err := s.pool.PingContext(ctx)
 		if err == nil {
 			return nil
@@ -246,18 +268,13 @@ func (s *Server) connect(ctx context.Context, address *url.URL) error {
 			return fmt.Errorf("connect to %s: %w", s.Name, err)
 		}
 
-		running, gone := output(exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", s.container))
+		running, gone := output(docker(ctx, "inspect", "--format", "{{.State.Running}}", s.container))
 		if gone != nil || running != "true" {
 			return s.died(ctx)
 		}
 
 		if time.Since(started) > startLimit {
 			return fmt.Errorf("%w: %w", s.died(ctx), err)
-		}
-
-		select {
-		case <-ctx.Done():
-		case <-time.After(retryEvery):
 		}
 	}
 }
@@ -288,8 +305,8 @@ func (s *Server) accept(ctx context.Context) error {
 		return ErrWatch
 	}
 
-	if _, err := s.pool.ExecContext(ctx,
-		"UPDATE performance_schema.setup_instruments SET enabled = 'YES' WHERE name = 'wait/lock/metadata/sql/mdl'"); err != nil {
+	const watch = "UPDATE performance_schema.setup_instruments SET enabled = 'YES' WHERE name = 'wait/lock/metadata/sql/mdl'"
+	if _, err := s.pool.ExecContext(ctx, watch); err != nil {
 		return fmt.Errorf("watch the locks: %w", err)
 	}
 
@@ -301,9 +318,9 @@ func DialectOf(version string) sqltext.Dialect {
 	dialect := sqltext.Dialect{MariaDB: strings.Contains(strings.ToLower(version), "mariadb")}
 	version = strings.TrimPrefix(version, "5.5.5-")
 
-	for _, part := range regexp.MustCompile(`\d+`).FindAllString(version, len("x.y.z")-2) {
+	for _, part := range regexp.MustCompile(`\d+`).FindAllString(version, versionParts) {
 		number, _ := strconv.Atoi(part) //nolint:errcheck // the pattern takes digits only
-		dialect.Version = dialect.Version*100 + number
+		dialect.Version = dialect.Version*versionStep + number
 	}
 
 	return dialect
@@ -360,7 +377,7 @@ func (s *Server) stop(ctx context.Context) error {
 			_ = s.pool.Close() //nolint:errcheck // the server goes away in the next line
 		}
 
-		if _, err := output(exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", s.container)); err != nil {
+		if _, err := output(docker(ctx, "rm", "--force", "--volumes", s.container)); err != nil {
 			return fmt.Errorf("remove the container %s: %w", s.container, err)
 		}
 

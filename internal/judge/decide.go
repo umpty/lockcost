@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/umpty/lockcost/internal/facts"
+	"github.com/umpty/lockcost/internal/lab"
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
-// plan says how large the tables are made for a measurement.
-type plan struct {
+// sizing says how large the tables are made for a measurement.
+type sizing struct {
 	table sqltext.Name
 	real  facts.Table
 	known bool
@@ -23,15 +24,16 @@ type plan struct {
 	rows  []int64
 }
 
-func (j *Judge) plan(about *subject) plan {
-	var chosen plan
+// largest returns the target with the most bytes in production, leaving out what the migration made itself.
+func (j *Judge) largest(about *subject) *sizing {
+	chosen := &sizing{}
 
 	for _, target := range about.targets {
 		if about.before[target] == nil || slices.Contains(j.fresh, target) {
 			continue
 		}
 
-		candidate := plan{table: target}
+		candidate := &sizing{table: target}
 		if j.facts != nil {
 			candidate.real, candidate.known = j.facts.Tables[target.Table]
 			candidate.known = candidate.known && target.Schema == j.facts.Schema
@@ -42,6 +44,11 @@ func (j *Judge) plan(about *subject) plan {
 		}
 	}
 
+	return chosen
+}
+
+func (j *Judge) size(about *subject) *sizing {
+	chosen := j.largest(about)
 	if chosen.table.Table == "" {
 		return chosen
 	}
@@ -78,8 +85,8 @@ func (j *Judge) buffer() int64 {
 }
 
 // decide turns what the server said and what was seen into a verdict. Where the two differ the worse one counts.
-func decide(answer *Answer, said word, seen sight) {
-	last := seen.last()
+func decide(answer *Answer, said *word, seen *sight) {
+	last, read := seen.last(), answer.Statement.Read()
 	answer.Algorithm, answer.Lock, answer.Why = said.clauses.Algorithm, said.clauses.Lock, said.why
 	answer.Rewrites = last.Copied > 0 || last.Rebuilt && said.known
 	answer.Guard = said.guard
@@ -88,42 +95,62 @@ func decide(answer *Answer, said word, seen sight) {
 		answer.Algorithm = byCopy
 	}
 
-	for i, run := range seen.runs {
-		answer.Measured = append(answer.Measured, Measurement{Rows: seen.rows[i], Bytes: seen.bytes[i], Took: run.Took})
+	for i := range seen.runs {
+		answer.Measured = append(answer.Measured, Measurement{Rows: seen.rows[i], Bytes: seen.bytes[i], Took: seen.runs[i].Took})
 	}
 
-	target := answer.Statement.Read().Targets
-	heavy := answer.Rewrites || seen.grows() || len(seen.runs) == 0 && said.clauses.Algorithm != instant
+	if said.known || len(seen.runs) > 0 {
+		answer.Verdict, answer.Stopped = judged(answer, said, seen, read.Targets[0].Table)
 
-	writes, reads := stopped(last, false), stopped(last, true)
+		return
+	}
+
+	if quick(read.Kind) {
+		answer.Verdict = Moment
+
+		return
+	}
+
+	answer.Verdict = Unjudged
+	answer.Reason = "the server has no way to ask how it does this, and it was not seen on rows"
+}
+
+// judged returns the verdict on what the server explained or what was seen on rows, and the tables that others wait for.
+func judged(answer *Answer, said *word, seen *sight, target string) (verdict Verdict, stopped []string) {
+	last := seen.last()
+	unseen := len(seen.runs) == 0 && said.clauses.Algorithm != instant
+
+	if !answer.Rewrites && !seen.grows() && !unseen {
+		return Moment, nil
+	}
+
+	writes, reads := waiting(said, last, target)
+
+	switch {
+	case len(reads) > 0:
+		return AllWait, reads
+	case len(writes) > 0:
+		return WritesWait, writes
+	case !said.known && last.Took < tellable:
+		return AllWait, []string{target}
+	default:
+		return Online, nil
+	}
+}
+
+// waiting lists the tables that writers and that readers wait for, by what the server says and by what was seen.
+func waiting(said *word, last *lab.Run, target string) (writes, reads []string) {
+	writes, reads = stopped(last, lab.Writing), stopped(last, lab.Reading)
 
 	if said.clauses.Lock == shared || said.clauses.Lock == exclusive {
-		writes = add(writes, target[0].Table)
+		writes = add(writes, target)
 	}
 
 	if said.clauses.Lock == exclusive {
-		reads = add(reads, target[0].Table)
+		reads = add(reads, target)
 	}
 
-	switch {
-	case !said.known && len(seen.runs) == 0:
-		answer.Verdict = Unjudged
-		answer.Reason = "the server has no way to ask how it does this, and it was not seen on rows"
-
-		if quick(answer.Statement.Read().Kind) {
-			answer.Verdict, answer.Reason = Moment, ""
-		}
-	case !heavy:
-		answer.Verdict = Moment
-	case len(reads) > 0:
-		answer.Verdict, answer.Stopped = AllWait, reads
-	case len(writes) > 0:
-		answer.Verdict, answer.Stopped = WritesWait, writes
-	case !said.known && last.Took < tellable:
-		answer.Verdict, answer.Stopped = AllWait, add(nil, target[0].Table)
-	default:
-		answer.Verdict = Online
-	}
+	return writes, reads
 }
 
 func add(tables []string, table string) []string {
@@ -142,40 +169,52 @@ func quick(kind sqltext.Kind) bool {
 }
 
 // estimate carries the measurement over to the size of the table in production.
-func (j *Judge) estimate(answer *Answer, about *subject, seen sight) {
+func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 	if answer.Verdict == Moment || answer.Verdict == Unjudged || len(seen.runs) == 0 {
 		return
 	}
 
-	plan := j.plan(about)
-	if !plan.known {
-		answer.Unmeasured = "because the size of " + plan.table.Table + " in production is not known without --facts"
+	size := j.size(about)
+	if !size.known {
+		answer.Unmeasured = "because the size of " + size.table.Table + " in production is not known without --facts"
 
 		return
 	}
 
-	made, bytes := seen.rows[len(seen.rows)-1], seen.bytes[len(seen.bytes)-1]
-	byRows := float64(plan.real.Rows) / float64(max(made, 1))
-	bySize := float64(plan.real.Bytes()) / float64(max(bytes, 1))
+	// Another program on this machine only makes a run slower, so the faster of the two is the better low end.
+	low := math.Inf(1)
 
-	small, large := max(1, min(byRows, bySize)), max(1, byRows, bySize)
-	took := seen.last().Took.Seconds()
+	for i := range seen.runs {
+		scale, _ := size.scale(seen.rows[i], seen.bytes[i])
+		low = min(low, seen.runs[i].Took.Seconds()*scale)
+	}
 
-	busy := took * highEnd * large * math.Pow(large, growth(seen))
+	last := len(seen.runs) - 1
+	_, large := size.scale(seen.rows[last], seen.bytes[last])
+
+	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
 	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
 
 	if answer.Rewrites {
 		// The old table is read, the new one is written to its place, to the doublewrite buffer and to the log.
 		const written = 3
 
-		disk = max(disk, float64(plan.real.Data+written*plan.real.Bytes())/DiskBytes)
-		answer.Disk = plan.real.Bytes()
+		disk = max(disk, float64(size.real.Data+written*size.real.Bytes())/DiskBytes)
+		answer.Disk = size.real.Bytes()
 	} else {
-		disk = max(disk, float64(plan.real.Data)/DiskBytes)
+		disk = max(disk, float64(size.real.Data)/DiskBytes)
 		answer.Disk = int64(float64(max(seen.grown, 0)) * large)
 	}
 
-	answer.Time = &Range{Low: span(took * lowEnd * small), High: span(busy + disk)}
+	answer.Time = &Range{Low: span(low * lowEnd), High: span(busy + disk)}
+}
+
+// scale is how many times larger the table is in production, by rows or by bytes, the smaller of the two first.
+func (s *sizing) scale(rows, bytes int64) (small, large float64) {
+	byRows := float64(s.real.Rows) / float64(max(rows, 1))
+	bySize := float64(s.real.Bytes()) / float64(max(bytes, 1))
+
+	return max(1, min(byRows, bySize)), max(1, byRows, bySize)
 }
 
 func span(seconds float64) time.Duration {
@@ -183,8 +222,8 @@ func span(seconds float64) time.Duration {
 }
 
 // note adds what has to be known besides the lock and the time.
-func (j *Judge) note(answer *Answer, about *subject, seen sight) {
-	works := answer.Verdict == Online || answer.Verdict == WritesWait || answer.Verdict == AllWait
+func (j *Judge) note(answer *Answer, about *subject) {
+	works := slices.Contains([]Verdict{Online, WritesWait, AllWait}, answer.Verdict)
 
 	if works && answer.Lock == none && (answer.Algorithm == inplace || answer.Algorithm == nocopy) {
 		answer.Notes = append(answer.Notes, Note{
@@ -200,12 +239,24 @@ func (j *Judge) note(answer *Answer, about *subject, seen sight) {
 	}
 
 	for _, target := range about.targets {
-		if before, after := about.before[target], about.after[target]; before != nil && after != nil {
-			for _, refusal := range before.Refusals(after, target) {
-				answer.Notes = append(answer.Notes, Note(refusal))
-			}
-		}
+		answer.Notes = append(answer.Notes, refusals(about, target)...)
 	}
+}
+
+func refusals(about *subject, target sqltext.Name) []Note {
+	before, after := about.before[target], about.after[target]
+	if before == nil || after == nil {
+		return nil
+	}
+
+	found := before.Refusals(after, target)
+	notes := make([]Note, 0, len(found))
+
+	for _, refusal := range found {
+		notes = append(notes, Note(refusal))
+	}
+
+	return notes
 }
 
 func (j *Judge) logSize() string {

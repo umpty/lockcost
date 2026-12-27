@@ -196,14 +196,15 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 
 	for _, table := range tables {
 		for _, writes := range []bool{false, true} {
-			query := "SELECT * FROM " + table.String() + " LIMIT 1"
+			query := everything(table) + " LIMIT 1"
 			if writes {
 				query += " FOR UPDATE"
 			}
 
 			session, err := l.session(ctx, l.Schema)
 			if err == nil {
-				if err = touch(ctx, session, query); err != nil {
+				err = touch(ctx, session, query)
+				if err != nil {
 					err = errors.Join(err, session.Close())
 				}
 			}
@@ -217,7 +218,7 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 			heard.group.Go(func() {
 				defer session.Close() //nolint:errcheck // the session has nothing left to lose
 
-				heard.pulse(ctx, session, query, beat{table: table, writes: writes})
+				heard.pulse(ctx, session, query, &beat{table: table, writes: writes})
 			})
 		}
 	}
@@ -225,14 +226,14 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 	return heard, nil
 }
 
-func (b *beats) pulse(ctx context.Context, session *sql.Conn, query string, about beat) {
+func (b *beats) pulse(ctx context.Context, session *sql.Conn, query string, about *beat) {
 	for ctx.Err() == nil {
 		about.from = time.Now()
 		err := touch(context.WithoutCancel(ctx), session, query)
 		about.to = time.Now()
 
 		b.lock.Lock()
-		b.slow = append(b.slow, about)
+		b.slow = append(b.slow, *about)
 		b.lock.Unlock()
 
 		// The table is gone or renamed. How long that took to find out is kept.
@@ -274,6 +275,11 @@ func (b *beats) stalls(started, ended time.Time) []Stall {
 	return stalls
 }
 
+// everything is the query of a program that reads all columns of a row.
+func everything(table sqltext.Name) string {
+	return "SELECT * FROM " + table.String() //nolint:unqueryvet // the columns differ for each table
+}
+
 // touch runs a query and reads all of its answer.
 func touch(ctx context.Context, session *sql.Conn, query string) error {
 	rows, err := session.QueryContext(ctx, query)
@@ -281,12 +287,16 @@ func touch(ctx context.Context, session *sql.Conn, query string) error {
 		return fmt.Errorf("%s: %w", Short(query), err)
 	}
 
-	for rows.Next() {
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	more := rows.Next()
+	for more {
+		more = rows.Next()
 	}
 
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("%s: %w", Short(query), err)
 	}
 
-	return rows.Close() //nolint:wrapcheck // the query went through
+	return nil
 }

@@ -1,7 +1,8 @@
+//go:build prove
+
 package main_test
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -90,119 +91,10 @@ const (
 	proofParent = 5000
 )
 
-type production struct {
-	name    string
-	address string
-	client  string
-	dump    string
-	db      *sql.DB
-}
-
-func docker(t *testing.T, input []byte, arguments ...string) string {
-	t.Helper()
-
-	command := exec.CommandContext(t.Context(), "docker", arguments...)
-	command.Stdin = bytes.NewReader(input)
-
-	var problem bytes.Buffer
-
-	command.Stderr = &problem
-
-	out, err := command.Output()
-	if err != nil {
-		t.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, problem.String())
-	}
-
-	return strings.TrimSpace(string(out))
-}
-
-// produce starts a server that stands for production.
-func produce(t *testing.T, image string, flags ...string) *production {
-	t.Helper()
-
-	arguments := []string{
-		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
-		"--env", "MYSQL_ROOT_PASSWORD=lab", "--env", "MARIADB_ROOT_PASSWORD=lab", "--env", "MYSQL_ROOT_HOST=%",
-		"--entrypoint", "sh", image, "-c", `exec timeout 3600 "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
-	}
-	name := docker(t, nil, append(arguments, append([]string{"--innodb-buffer-pool-size=128M"}, flags...)...)...)
-
-	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "--force", "--volumes", name).Run() //nolint:errcheck,noctx // the test is over
-	})
-
-	address, _, _ := strings.Cut(docker(t, nil, "port", name, "3306/tcp"), "\n")
-
-	db, err := sql.Open("mysql", "root:lab@tcp("+address+")/?interpolateParams=true")
-	check(t, err)
-	t.Cleanup(func() { check(t, db.Close()) })
-	// A session that comes back from the pool keeps its settings, such as a limit on waiting.
-	db.SetMaxIdleConns(0)
-
-	for started := time.Now(); ; time.Sleep(time.Second) {
-		err := db.PingContext(t.Context())
-		if err == nil {
-			break
-		}
-
-		running := docker(t, nil, "inspect", "--format", "{{.State.Running}}", name)
-		if running != "true" || time.Since(started) > 5*time.Minute {
-			logs, _ := exec.CommandContext(t.Context(), "docker", "logs", "--tail", "10", name).CombinedOutput() //nolint:errcheck // the test fails anyway
-			t.Fatalf("production does not start (running: %s): %v\n%s", running, err, logs)
-		}
-	}
-
-	made := &production{name: name, address: address, client: "mysql", dump: "mysqldump", db: db}
-	if strings.HasPrefix(image, "mariadb") {
-		made.client, made.dump = "mariadb", "mariadb-dump"
-	}
-
-	return made
-}
-
-func (p *production) do(t *testing.T, statements ...string) {
-	t.Helper()
-
-	session, err := p.db.Conn(t.Context())
-	check(t, err)
-
-	defer session.Close()
-
-	for _, statement := range append([]string{"CREATE DATABASE IF NOT EXISTS shop", "USE shop"}, statements...) {
-		if _, err := session.ExecContext(t.Context(), statement); err != nil {
-			t.Fatalf("%s: %v", statement, err)
-		}
-	}
-}
-
-func check(t *testing.T, err error) {
-	t.Helper()
-
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func rename(statement string, number int) string {
 	names := regexp.MustCompile(`\b(TABLE|ON|REFERENCES|TO|TRIGGER|UPDATE|FROM|CONSTRAINT|FOREIGN KEY) (t|p|k|n|g|ft)\b`)
 
 	return names.ReplaceAllString(statement, "${1} ${2}"+strconv.Itoa(number))
-}
-
-type answered struct {
-	Verdict string   `json:"verdict"`
-	SQL     string   `json:"sql"`
-	Stopped []string `json:"stopped"`
-	Finding bool     `json:"finding"`
-	Reason  string   `json:"reason"`
-	Lock    string   `json:"lock"`
-	Algo    string   `json:"algorithm"`
-	Guard   string   `json:"guard"`
-	Waits   []struct {
-		Table      string `json:"table"`
-		WritesOnly bool   `json:"writes_only"`
-	} `json:"waits"`
-	Seconds *struct{ Low, High float64 } `json:"seconds"`
 }
 
 func TestProveAnswers(t *testing.T) {
@@ -260,8 +152,8 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 
 	directory := t.TempDir()
 	questions, _, _ := program(t, nil, "questions")
-	facts := docker(t, []byte(questions), "exec", "-i", "--env", "MYSQL_PWD=lab", p.name, p.client, "-uroot", "--batch", "--raw", "--skip-column-names", "shop")
-	schema := docker(t, nil, "exec", "--env", "MYSQL_PWD=lab", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
+	facts := p.answer(t, questions)
+	schema := docker(t, "exec", "--env", "MYSQL_PWD=lab", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
 
 	for name, content := range map[string]string{"facts.json": facts, "schema.sql": schema, "migration.sql": migration} {
 		check(t, os.WriteFile(filepath.Join(directory, name), []byte(content), 0o600))
@@ -273,13 +165,27 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 		t.Fatalf("exit %d: %s", code, problems)
 	}
 
-	var document struct{ Statements []answered }
+	var document answers
 
 	if err := json.Unmarshal([]byte(out), &document); err != nil {
 		t.Fatalf("%v in %s\n%s", err, out, problems)
 	}
 
 	return document.Statements
+}
+
+// answer gives production the printed questions.
+func (p *production) answer(t *testing.T, questions string) string {
+	t.Helper()
+
+	command := exec.CommandContext(t.Context(), "docker", "exec", "-i", setting, "MYSQL_PWD=lab", p.name, p.client,
+		"-uroot", "--batch", "--raw", "--skip-column-names", "shop")
+	command.Stdin = strings.NewReader(questions)
+
+	out, err := command.Output()
+	check(t, err)
+
+	return string(out)
 }
 
 type seen struct {

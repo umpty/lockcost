@@ -33,7 +33,8 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 		}
 	}
 
-	if err := j.shapes(ctx, about.targets, about.before); err != nil {
+	err = j.shapes(ctx, about.targets, about.before)
+	if err != nil {
 		return err
 	}
 
@@ -41,9 +42,26 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
+	reach, err := j.reach(ctx, about)
+	if err != nil {
+		return err
+	}
+
+	err = j.lab.Restore(ctx, about.kept, nil)
+	if err != nil {
+		return err //nolint:wrapcheck // the lab says what it did
+	}
+
+	j.spread(answer, about, reach)
+
+	return nil
+}
+
+// reach carries the write out on some rows and takes it back.
+func (j *Judge) reach(ctx context.Context, about *subject) (lab.Reach, error) {
 	sample := func(ctx context.Context) error {
 		for _, name := range about.targets {
-			if _, err := j.lab.Fill(ctx, lab.Filling{Table: name, Rows: sampleRows, Shape: about.before[name]}); err != nil {
+			if _, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: sampleRows, Shape: about.before[name]}); err != nil {
 				return err //nolint:wrapcheck // the lab says what it did
 			}
 		}
@@ -52,21 +70,10 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 	}
 
 	if err := j.lab.Restore(ctx, about.kept, sample); err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
+		return lab.Reach{}, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	reach, err := j.lab.Reach(ctx, about.text, about.targets)
-	if err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
-	}
-
-	if err := j.lab.Restore(ctx, about.kept, nil); err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
-	}
-
-	j.spread(answer, about, reach)
-
-	return nil
+	return j.lab.Reach(ctx, about.text, about.targets) //nolint:wrapcheck // the lab says what it did
 }
 
 // spread tells which tables a write goes through as a whole.
@@ -81,14 +88,7 @@ func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 		return
 	}
 
-	for name, share := range reach.Shares {
-		if share*half >= 1 && !slices.Contains(j.fresh, name) {
-			answer.Stopped = append(answer.Stopped, name.Table)
-		}
-	}
-
-	slices.Sort(answer.Stopped)
-
+	answer.Stopped = j.swept(reach)
 	small, largest := j.small(about.targets)
 
 	switch {
@@ -114,13 +114,26 @@ func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 	}
 }
 
+// swept lists the tables of which a write locked most rows.
+func (j *Judge) swept(reach lab.Reach) []string {
+	var tables []string
+
+	for name, share := range reach.Shares {
+		if share*half >= 1 && !slices.Contains(j.fresh, name) {
+			tables = append(tables, name.Table)
+		}
+	}
+
+	slices.Sort(tables)
+
+	return tables
+}
+
 // small reports whether all of the tables are known to have few rows, and the most that one can have.
-func (j *Judge) small(tables []sqltext.Name) (bool, int64) {
+func (j *Judge) small(tables []sqltext.Name) (small bool, most int64) {
 	if j.facts == nil {
 		return false, 0
 	}
-
-	var most int64
 
 	for _, name := range tables {
 		if slices.Contains(j.fresh, name) {

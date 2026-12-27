@@ -14,6 +14,8 @@ import (
 func TestAnswersArguments(t *testing.T) {
 	t.Parallel()
 
+	const gone = "migration.sqlx"
+
 	directory := t.TempDir()
 	migration := save(t, directory, "migration.sql", "ALTER TABLE t ADD x INT;\n")
 	aurora := save(t, directory, "aurora.json", `{"lockcost": 1, "version": "8.0.mysql_aurora.3.11.0", "schema": "shop"}`+"\n"+`{"end": 1}`+"\n")
@@ -27,26 +29,26 @@ func TestAnswersArguments(t *testing.T) {
 		stderr    string
 	}{
 		"no arguments":        {stdout: "Exit codes: 0"},
-		"help":                {arguments: []string{"check", "--help"}, stdout: "--facts"},
+		"help":                {arguments: []string{checks, "--help"}, stdout: factsOption},
 		"version":             {arguments: []string{"--version"}, stdout: "lockcost "},
 		"questions":           {arguments: []string{"questions"}, stdout: "SELECT JSON_OBJECT('end', 1);"},
 		"unknown command":     {arguments: []string{"chekc"}, code: 2, stderr: "did you mean check"},
 		"no such command":     {arguments: []string{"zzzzzz"}, code: 2, stderr: `unknown command "zzzzzz"`},
-		"unknown option":      {arguments: []string{"check", "--what"}, code: 2, stderr: "usage: lockcost check"},
-		"two migrations":      {arguments: []string{"check", "a", "b"}, code: 2, stderr: "usage: lockcost check"},
-		"no server":           {arguments: []string{"check", migration}, code: 2, stderr: "name the server of production"},
-		"input twice":         {arguments: []string{"check", "--server", "mysql:8.4.13", "--schema", "-", "-"}, code: 2, stderr: "only one of the inputs"},
-		"color":               {arguments: []string{"check", "--server", "mysql:8.4.13", "--color", "blue", migration}, code: 2, stderr: "--color takes"},
-		"limit":               {arguments: []string{"check", "--server", "mysql:8.4.13", "--limit", "-1s", migration}, code: 2, stderr: "--limit cannot"},
-		"no such migration":   {arguments: []string{"check", "--server", "mysql:8.4.13", migration + "x"}, code: 3, stderr: "migration.sqlx"},
-		"no such schema":      {arguments: []string{"check", "--server", "mysql:8.4.13", "--schema", migration + "x", migration}, code: 3, stderr: "migration.sqlx"},
-		"no such facts":       {arguments: []string{"check", "--facts", migration + "x", migration}, code: 3, stderr: "migration.sqlx"},
-		"facts are something": {arguments: []string{"check", "--facts", migration, migration}, code: 3, stderr: "this is not the answer to the questions"},
-		"aurora":              {arguments: []string{"check", "--facts", aurora, migration}, code: 3, stderr: "this is Aurora"},
-		"galera":              {arguments: []string{"check", "--facts", galera, migration}, code: 3, stderr: "Galera"},
-		"no address":          {arguments: []string{"check", "--server", "production", migration}, code: 2, stderr: "mysql://user@host:port"},
-		"password":            {arguments: []string{"check", "--server", "mysql://root:secret@127.0.0.1:1", migration}, code: 2, stderr: "LOCKCOST_PASSWORD"},
-		"nobody answers":      {arguments: []string{"check", "--server", "mysql://root@127.0.0.1:1", migration}, code: 3, stderr: "connect to 127.0.0.1:1"},
+		"unknown option":      {arguments: []string{checks, "--what"}, code: 2, stderr: "usage: lockcost check"},
+		"two migrations":      {arguments: []string{checks, "a", "b"}, code: 2, stderr: "usage: lockcost check"},
+		"no server":           {arguments: []string{checks, migration}, code: 2, stderr: "name the server of production"},
+		"input twice":         {arguments: []string{checks, serverOption, mysqlImage, schemaOption, "-", "-"}, code: 2, stderr: "only one of the inputs"},
+		"color":               {arguments: []string{checks, serverOption, mysqlImage, "--color", "blue", migration}, code: 2, stderr: "--color takes"},
+		"limit":               {arguments: []string{checks, serverOption, mysqlImage, "--limit", "-1s", migration}, code: 2, stderr: "--limit cannot"},
+		"no such migration":   {arguments: []string{checks, serverOption, mysqlImage, migration + "x"}, code: 3, stderr: gone},
+		"no such schema":      {arguments: []string{checks, serverOption, mysqlImage, schemaOption, migration + "x", migration}, code: 3, stderr: gone},
+		"no such facts":       {arguments: []string{checks, factsOption, migration + "x", migration}, code: 3, stderr: gone},
+		"facts are something": {arguments: []string{checks, factsOption, migration, migration}, code: 3, stderr: "this is not the answer to the questions"},
+		"aurora":              {arguments: []string{checks, factsOption, aurora, migration}, code: 3, stderr: "this is Aurora"},
+		"galera":              {arguments: []string{checks, factsOption, galera, migration}, code: 3, stderr: "Galera"},
+		"no address":          {arguments: []string{checks, serverOption, "production", migration}, code: 2, stderr: "mysql://user@host:port"},
+		"password":            {arguments: []string{checks, serverOption, "mysql://root:secret@127.0.0.1:1", migration}, code: 2, stderr: "LOCKCOST_PASSWORD"},
+		"nobody answers":      {arguments: []string{checks, serverOption, "mysql://root@127.0.0.1:1", migration}, code: 3, stderr: "connect to 127.0.0.1:1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -68,7 +70,7 @@ func TestNeedsDockerForAnImage(t *testing.T) {
 
 	migration := save(t, t.TempDir(), "migration.sql", "ALTER TABLE t ADD x INT;\n")
 
-	_, problems, code := program(t, []string{"PATH=" + t.TempDir()}, "check", "--server", "mysql:8.4.13", migration)
+	_, problems, code := program(t, []string{"PATH=" + t.TempDir()}, checks, serverOption, mysqlImage, migration)
 	if code != 3 || !strings.Contains(problems, "docker is needed") {
 		t.Errorf("exit %d: %s", code, problems)
 	}
@@ -81,7 +83,7 @@ func TestRefusesInputThatIsTooLarge(t *testing.T) {
 	check(t, os.WriteFile(name, nil, 0o600))
 	check(t, os.Truncate(name, 64<<20+1))
 
-	_, problems, code := program(t, nil, "check", "--server", "mysql:8.4.13", name)
+	_, problems, code := program(t, nil, checks, serverOption, mysqlImage, name)
 	if code != 3 || !strings.Contains(problems, "larger than 64 MB") {
 		t.Errorf("exit %d: %s", code, problems)
 	}
@@ -93,7 +95,7 @@ func TestFailsWhenOutputCannotBeWritten(t *testing.T) {
 	readOnly, err := os.Open(os.DevNull)
 	check(t, err)
 
-	defer readOnly.Close()
+	defer func() { check(t, readOnly.Close()) }()
 
 	code, problems := into(t, readOnly)
 	if code != 3 || !strings.HasPrefix(problems, "lockcost: ") {
@@ -108,10 +110,10 @@ func TestStopsQuietlyWhenNobodyReads(t *testing.T) {
 	check(t, err)
 	check(t, reader.Close())
 
-	defer writer.Close()
+	defer func() { check(t, writer.Close()) }()
 
 	code, problems := into(t, writer)
-	if runtime.GOOS == "windows" && code != 0 || runtime.GOOS != "windows" && code != -int(syscall.SIGPIPE) || problems != "" {
+	if runtime.GOOS == windows && code != 0 || runtime.GOOS != windows && code != -int(syscall.SIGPIPE) || problems != "" {
 		t.Errorf("exit %d: %q", code, problems)
 	}
 }

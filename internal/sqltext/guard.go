@@ -87,31 +87,38 @@ func (s Statement) clauses() []clause {
 func (s Statement) Guard(clauses Clauses) (string, bool) {
 	bare := s.without()
 
-	switch s.Read().Kind {
-	case AlterTable:
+	kind := s.Read().Kind
+	if kind == AlterTable {
 		return bare.guardAlter(clauses), true
-	case CreateIndex:
+	}
+
+	if kind == CreateIndex {
 		return bare.Text + " " + clauses.join(" "), true
-	case DropIndex:
-		reader := reader{tokens: bare.tokens}
-		reader.takeAll("DROP", "INDEX")
-		reader.ifExists()
+	}
 
-		index := bare.Text[bare.tokens[2].start:reader.peek(0).end]
-		on := reader.after("ON")
-
-		if len(on) == 0 {
-			return "", false
-		}
-
-		return "ALTER TABLE " + on[0].String() + " DROP INDEX " + index + ", " + clauses.String(), true
-	default:
+	if kind != DropIndex {
 		return "", false
 	}
+
+	reader := cursor{tokens: bare.tokens}
+	reader.takeAll("DROP", "INDEX")
+
+	from := reader.peek(0).start
+
+	reader.ifExists()
+
+	index := bare.Text[from:reader.peek(0).end]
+
+	on := reader.on()
+	if len(on) == 0 {
+		return "", false
+	}
+
+	return "ALTER TABLE " + on[0].String() + " DROP INDEX " + index + ", " + clauses.String(), true
 }
 
 func (s Statement) guardAlter(clauses Clauses) string {
-	reader := reader{tokens: s.tokens}
+	reader := cursor{tokens: s.tokens}
 	first := reader.first()
 
 	if first >= len(s.tokens) {
@@ -119,15 +126,14 @@ func (s Statement) guardAlter(clauses Clauses) string {
 	}
 
 	reader.at = first
-	if reader.peek(1).is("PARTITION") && !reader.peek(0).is("REMOVE") || reader.peek(0).is("PARTITION") && !reader.peek(1).is("BY") {
+	if reader.partitions() {
 		at := s.tokens[first].start
 
 		return s.Text[:at] + clauses.String() + ", " + s.Text[at:]
 	}
 
 	for ; reader.at < len(s.tokens); reader.at++ {
-		options := reader.peek(0).is("PARTITION") && reader.peek(1).is("BY") || reader.peek(0).is("REMOVE") && reader.peek(1).is("PARTITIONING")
-		if !options || reader.depth() > 0 {
+		if !reader.divides() || reader.depth() > 0 {
 			continue
 		}
 
@@ -142,6 +148,17 @@ func (s Statement) guardAlter(clauses Clauses) string {
 	}
 
 	return s.Text + ", " + clauses.String()
+}
+
+// partitions reports whether the clause is about single partitions, such as ADD PARTITION. The server wants
+// the algorithm in front of it.
+func (r *cursor) partitions() bool {
+	return r.peek(1).is("PARTITION") && !r.peek(0).is("REMOVE") || r.peek(0).is("PARTITION") && !r.peek(1).is("BY")
+}
+
+// divides reports whether PARTITION BY or REMOVE PARTITIONING starts here, which comes behind all clauses.
+func (r *cursor) divides() bool {
+	return r.peek(0).is("PARTITION") && r.peek(1).is("BY") || r.peek(0).is("REMOVE") && r.peek(1).is("PARTITIONING")
 }
 
 // without returns the statement without its own clauses and without comments behind it.
@@ -206,7 +223,7 @@ func fileName(name string) string {
 		switch {
 		case letter >= utf8.RuneSelf:
 			pattern.WriteString("(?:@[0-9a-f]{4}|@[0-9][0-9a-zA-Z])")
-		case letter == '_' || wordByte(byte(letter)) && letter != '$' && letter != '@':
+		case letter == '_' || wordByte(string(letter)[0]) && letter != '$' && letter != '@':
 			pattern.WriteRune(letter)
 		default:
 			fmt.Fprintf(&pattern, "@%04x", letter)

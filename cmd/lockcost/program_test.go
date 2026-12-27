@@ -24,7 +24,7 @@ var build = sync.OnceValues(func() (string, error) {
 	}
 
 	binary := filepath.Join(directory, "lockcost")
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windows {
 		binary += ".exe"
 	}
 
@@ -33,7 +33,7 @@ var build = sync.OnceValues(func() (string, error) {
 		arguments = append(arguments, "-cover", "-covermode=atomic", "-coverpkg=github.com/umpty/lockcost/...")
 	}
 
-	out, err := exec.Command("go", append(arguments, ".")...).CombinedOutput() //nolint:noctx // it is the first thing any test does
+	out, err := exec.Command("go", append(arguments, ".")...).CombinedOutput()
 	if err != nil {
 		return "", errors.New(string(out)) //nolint:err113 // the compiler says it
 	}

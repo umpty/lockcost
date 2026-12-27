@@ -31,7 +31,7 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 
 	var err error
 
-	switch change.Kind {
+	switch change.Kind { //nolint:exhaustive // all others change a table
 	case sqltext.Unknown:
 		answer.Verdict = Unjudged
 		answer.Reason = "lockcost does not know this kind of statement and did not run it"
@@ -39,8 +39,7 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 		err = j.lab.Session(ctx, statement.Text)
 	case sqltext.Use:
 		err = j.lab.Use(ctx, change.Targets[0].Table)
-	case sqltext.Read, sqltext.Transaction:
-	case sqltext.Insert:
+	case sqltext.Read, sqltext.Transaction, sqltext.Insert:
 	case sqltext.Write:
 		err = j.write(ctx, &answer, change)
 	default:
@@ -69,35 +68,40 @@ type subject struct {
 	before map[sqltext.Name]*lab.Shape
 	after  map[sqltext.Name]*lab.Shape
 	kept   *lab.Snapshot
+	// refused is why the server does not take the statement at all.
+	refused error
 }
 
 func (s *subject) all() []sqltext.Name { return slices.Concat(s.targets, s.around) }
 
 func (j *Judge) change(ctx context.Context, answer *Answer, change sqltext.Change) error {
-	about, refused, err := j.look(ctx, answer.Statement, change)
+	about, err := j.look(ctx, answer.Statement, change)
 	if err != nil {
 		return err
 	}
 
-	if refused != nil {
-		answer.Verdict, answer.Reason = Fails, refused.Error()
+	if about.refused != nil {
+		answer.Verdict, answer.Reason = Fails, about.refused.Error()
 
 		return j.lab.Restore(ctx, about.kept, nil) //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err := j.held(ctx, answer, about); err != nil {
+	err = j.held(ctx, answer, about)
+	if err != nil {
 		return err
 	}
 
 	if j.used(about.targets) && change.Kind != sqltext.CreateTable {
-		if err := j.weigh(ctx, answer, about); err != nil {
+		err = j.weigh(ctx, answer, about)
+		if err != nil {
 			return err
 		}
 	} else if len(answer.Waits) > 0 {
 		answer.Verdict = Moment
 	}
 
-	if err := j.carryOut(ctx, about); err != nil {
+	err = j.carryOut(ctx, about)
+	if err != nil {
 		return err
 	}
 
@@ -124,13 +128,13 @@ func (j *Judge) used(tables []sqltext.Name) bool {
 func (j *Judge) remember(ctx context.Context, about *subject) error {
 	if about.change.Kind == sqltext.CreateTable || about.change.Kind == sqltext.CreateView {
 		for _, target := range about.change.Targets {
-			made, _, exists, err := j.lab.Find(ctx, target)
+			made, err := j.lab.Find(ctx, target)
 			if err != nil {
 				return err //nolint:wrapcheck // the lab says what it did
 			}
 
-			if exists && !slices.Contains(about.kept.Names(), made) {
-				j.fresh = append(j.fresh, made)
+			if made.Exists && !slices.Contains(about.kept.Names(), made.Name) {
+				j.fresh = append(j.fresh, made.Name)
 			}
 		}
 	}
@@ -145,35 +149,41 @@ func (j *Judge) remember(ctx context.Context, about *subject) error {
 }
 
 // look finds the tables that a change is about and tries it once.
-func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change sqltext.Change) (*subject, error, error) {
+func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change sqltext.Change) (*subject, error) {
 	about := &subject{
 		change: change, text: statement.Text,
 		before: map[sqltext.Name]*lab.Shape{}, after: map[sqltext.Name]*lab.Shape{},
 	}
 
-	if err := j.aim(ctx, about); err != nil {
-		return nil, nil, err
+	err := j.aim(ctx, about)
+	if err != nil {
+		return nil, err
 	}
 
-	var err error
 	if about.around, err = j.lab.Relatives(ctx, about.targets); err != nil {
-		return nil, nil, err //nolint:wrapcheck // the lab says what it did
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
 	if about.kept, err = j.lab.Snapshot(ctx, about.all()); err != nil {
-		return nil, nil, err //nolint:wrapcheck // the lab says what it did
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err := j.shapes(ctx, about.targets, about.before); err != nil {
-		return nil, nil, err
+	err = j.shapes(ctx, about.targets, about.before)
+	if err != nil {
+		return nil, err
 	}
 
 	run, err := j.lab.Run(ctx, statement.Text, nil)
-	if err != nil || run.Refused != nil {
-		return about, run.Refused, err //nolint:wrapcheck // the lab says what it did
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	return about, nil, j.compare(ctx, about)
+	about.refused = run.Refused
+	if about.refused == nil {
+		err = j.compare(ctx, about)
+	}
+
+	return about, err
 }
 
 // aim finds the tables that the statement names, and gives them the state they have in production.
@@ -190,19 +200,20 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 	}
 
 	for _, target := range named {
-		found, view, exists, err := j.lab.Find(ctx, target)
+		found, err := j.lab.Find(ctx, target)
 		if err != nil {
 			return err //nolint:wrapcheck // the lab says what it did
 		}
 
-		if exists && !view {
-			if err := j.lab.Hide(ctx, found); err != nil {
-				return fmt.Errorf("%s: %w", found.Table, err)
+		if found.Exists && !found.View {
+			err = j.lab.Match(ctx, found.Name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", found.Name.Table, err)
 			}
 		}
 
-		if !slices.Contains(about.targets, found) {
-			about.targets = append(about.targets, found)
+		if !slices.Contains(about.targets, found.Name) {
+			about.targets = append(about.targets, found.Name)
 		}
 	}
 
@@ -211,11 +222,12 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 
 func (j *Judge) shapes(ctx context.Context, names []sqltext.Name, into map[sqltext.Name]*lab.Shape) error {
 	for _, name := range names {
-		if _, view, exists, err := j.lab.Find(ctx, name); err != nil || view || !exists {
-			if err != nil {
-				return err //nolint:wrapcheck // the lab says what it did
-			}
+		found, err := j.lab.Find(ctx, name)
+		if err != nil {
+			return err //nolint:wrapcheck // the lab says what it did
+		}
 
+		if found.View || !found.Exists {
 			continue
 		}
 
@@ -241,7 +253,8 @@ func (j *Judge) compare(ctx context.Context, about *subject) error {
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err := j.lab.Restore(ctx, about.kept, nil); err != nil {
+	err = j.lab.Restore(ctx, about.kept, nil)
+	if err != nil {
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
@@ -265,7 +278,7 @@ func (j *Judge) few(about *subject) func(context.Context) error {
 	return func(ctx context.Context) error {
 		for name, shape := range about.before {
 			// A table that takes no made-up rows is held without one.
-			_, err := j.lab.Fill(ctx, lab.Filling{Table: name, Rows: fewRows, Shape: shape, After: about.after[name]})
+			_, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: fewRows, Shape: shape, After: about.after[name]})
 			if err != nil && !errors.Is(err, lab.ErrRows) {
 				return err //nolint:wrapcheck // the lab says what it did
 			}
@@ -280,12 +293,12 @@ func (j *Judge) held(ctx context.Context, answer *Answer, about *subject) error 
 	var tables []sqltext.Name
 
 	for _, name := range about.all() {
-		_, _, exists, err := j.lab.Find(ctx, name)
+		found, err := j.lab.Find(ctx, name)
 		if err != nil {
 			return err //nolint:wrapcheck // the lab says what it did
 		}
 
-		if exists && !slices.Contains(j.fresh, name) {
+		if found.Exists && !slices.Contains(j.fresh, name) {
 			tables = append(tables, name)
 		}
 	}
@@ -294,8 +307,8 @@ func (j *Judge) held(ctx context.Context, answer *Answer, about *subject) error 
 		return nil
 	}
 
-	for _, writes := range []bool{false, true} {
-		waits, err := j.hold(ctx, about, tables, writes)
+	for _, use := range []lab.Use{lab.Reading, lab.Writing} {
+		waits, err := j.hold(ctx, about, tables, use)
 		if err != nil {
 			return err
 		}
@@ -311,7 +324,7 @@ func (j *Judge) held(ctx context.Context, answer *Answer, about *subject) error 
 }
 
 // hold tries it with some rows, and without any when the statement refuses the made-up ones.
-func (j *Judge) hold(ctx context.Context, about *subject, tables []sqltext.Name, writes bool) ([]lab.Wait, error) {
+func (j *Judge) hold(ctx context.Context, about *subject, tables []sqltext.Name, use lab.Use) ([]lab.Wait, error) {
 	var refused error
 
 	for _, fill := range []func(context.Context) error{j.few(about), nil} {
@@ -324,11 +337,11 @@ func (j *Judge) hold(ctx context.Context, about *subject, tables []sqltext.Name,
 			err   error
 		)
 
-		waits, refused, err = j.lab.Holders(ctx, about.text, tables, writes)
+		waits, refused, err = j.lab.Holders(ctx, about.text, tables, use)
 		if err != nil || refused == nil {
 			return waits, err //nolint:wrapcheck // the lab says what it did
 		}
 	}
 
-	return nil, refused
+	return nil, refused //nolint:wrapcheck // the server says it
 }

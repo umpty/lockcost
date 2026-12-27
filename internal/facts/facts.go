@@ -43,7 +43,7 @@ type Table struct {
 }
 
 // Bytes is what the table takes with its indexes.
-func (t Table) Bytes() int64 { return t.Data + t.Indexes }
+func (t *Table) Bytes() int64 { return t.Data + t.Indexes }
 
 // Facts are the answers of one server.
 type Facts struct {
@@ -89,7 +89,7 @@ func Read(source io.Reader) (*Facts, error) {
 	lines.Buffer(nil, longestLine)
 
 	var (
-		inside   []answer
+		inside   []*answer
 		ended    bool
 		hasStart bool
 	)
@@ -108,8 +108,8 @@ func Read(source io.Reader) (*Facts, error) {
 		hasStart, ended = true, read.End == 1
 
 		if read.Inside != "" {
-			inside = append(inside, read)
-		} else if err := facts.take(read); err != nil {
+			inside = append(inside, &read)
+		} else if err := facts.take(&read); err != nil {
 			return nil, err
 		}
 	}
@@ -118,7 +118,11 @@ func Read(source io.Reader) (*Facts, error) {
 		return nil, fmt.Errorf("read the facts: %w", err)
 	}
 
-	return facts, facts.finish(inside, hasStart, ended)
+	if err := facts.finish(inside, hasStart, ended); err != nil {
+		return nil, err
+	}
+
+	return facts, nil
 }
 
 // parse also takes a line in which the client doubled the backslashes.
@@ -133,7 +137,7 @@ func parse(line []byte) (answer, error) {
 	return read, err //nolint:wrapcheck // the caller says which line
 }
 
-func (f *Facts) take(read answer) error {
+func (f *Facts) take(read *answer) error {
 	switch {
 	case read.Lockcost == 1:
 		if read.Schema == nil {
@@ -163,7 +167,7 @@ func (f *Facts) take(read answer) error {
 	return nil
 }
 
-func (f *Facts) finish(inside []answer, hasStart, ended bool) error {
+func (f *Facts) finish(inside []*answer, hasStart, ended bool) error {
 	switch {
 	case !hasStart:
 		return ErrFormat
@@ -173,7 +177,7 @@ func (f *Facts) finish(inside []answer, hasStart, ended bool) error {
 		return ErrCut
 	}
 
-	plain := map[string][]answer{}
+	plain := map[string][]*answer{}
 
 	for _, found := range inside {
 		name, _, _ := strings.Cut(strings.Replace(found.Inside, "#P#", "#p#", 1), "#p#")

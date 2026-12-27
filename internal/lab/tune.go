@@ -97,7 +97,7 @@ func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
 			continue
 		}
 
-		was := s.columns[at]
+		was := &s.columns[at]
 		if was.nullable && !now.nullable {
 			refusals = append(refusals, Refusal{
 				Code: "nulls",
@@ -106,7 +106,7 @@ func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
 			})
 		}
 
-		if was.narrows(now) {
+		if was.narrows(&now) {
 			refusals = append(refusals, Refusal{
 				Code: "values",
 				Text: now.name + " goes from " + was.full + " to " + now.full + ": fails when a value does not fit, or cuts it without strict mode",

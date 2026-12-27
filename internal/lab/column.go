@@ -80,64 +80,79 @@ func (n number) text(length int64) string {
 	}
 }
 
-func (c column) isText() bool {
+func (c *column) isText() bool {
 	return slices.Contains([]string{
 		"char", "varchar", "binary", "varbinary", "tinytext", "text", "mediumtext", "longtext",
-		"tinyblob", "blob", "mediumblob", "longblob", "json",
+		"tinyblob", "blob", "mediumblob", "longblob", kindJSON,
 	}, c.kind)
 }
 
-func (c column) bytes() int64 {
+const (
+	tiny       = 1
+	small      = 2
+	medium     = 3
+	normal     = 4
+	bitsOfByte = 8
+
+	kindInteger = "bigint"
+	kindJSON    = "json"
+	kindEnum    = "enum"
+	kindDecimal = "decimal"
+)
+
+func (c *column) bytes() int64 {
 	switch c.kind {
-	case "tinyint", "year", "enum", "bit":
-		return 1
+	case "tinyint", "year", kindEnum, "bit":
+		return tiny
 	case "smallint":
-		return 2
+		return small
 	case "mediumint", "date", "time":
-		return 3
+		return medium
 	case "int", "float", "timestamp":
-		return 4
+		return normal
 	default:
 		return fixedBytes
 	}
 }
 
+func (c *column) unsigned() bool { return strings.Contains(c.full, "unsigned") }
+
 // ceiling is one more than the largest whole number that the type takes.
-func (c column) ceiling() (int64, bool) {
-	bits := map[string]int{"tinyint": 8, "smallint": 16, "mediumint": 24, "int": 32, "bigint": 63}[c.kind]
-	if bits == 0 {
+func (c *column) ceiling() (int64, bool) {
+	if !slices.Contains([]string{"tinyint", "smallint", "mediumint", "int", kindInteger}, c.kind) {
 		return 0, false
 	}
 
-	if !strings.Contains(c.full, "unsigned") && c.kind != "bigint" {
-		bits--
+	if c.kind == kindInteger {
+		return math.MaxInt64, true
 	}
 
-	if bits == 63 {
-		return math.MaxInt64, true
+	bits := c.bytes() * bitsOfByte
+	if !c.unsigned() {
+		bits--
 	}
 
 	return 1 << bits, true
 }
 
 // value returns an expression for the column.
-func (c column) value(from number, length int64) (string, error) {
+func (c *column) value(from number, length int64) (string, error) {
 	if limit, whole := c.ceiling(); whole {
 		return from.whole(limit), nil
 	}
 
-	if c.isText() && c.kind != "json" {
+	if c.isText() && c.kind != kindJSON {
 		return from.text(length), nil
 	}
 
 	switch c.kind {
-	case "json":
+	case kindJSON:
 		return "JSON_OBJECT('k', " + from.text(length) + ")", nil
-	case "decimal":
+	case kindDecimal:
 		return c.decimal(from), nil
 	case "float", "double":
 		return "(" + from.whole(1<<bitsOfNoise) + " / 100)", nil
-	case "enum":
+	case kindEnum:
 		return "(1 + " + from.whole(int64(len(c.choices()))) + ")", nil
 	case "set":
 		return "1", nil
@@ -148,7 +163,7 @@ func (c column) value(from number, length int64) (string, error) {
 	return c.other(from)
 }
 
-func (c column) other(from number) (string, error) {
+func (c *column) other(from number) (string, error) {
 	switch c.kind {
 	case "date":
 		return "DATE_ADD('2005-01-01', INTERVAL " + from.whole(dates) + " DAY)", nil
@@ -177,7 +192,7 @@ func (c column) other(from number) (string, error) {
 	return "", fmt.Errorf("%w %s of %s", errType, c.full, c.name)
 }
 
-func (c column) geometry() (string, bool) {
+func (c *column) geometry() (string, bool) {
 	text := map[string]string{
 		"point": "POINT(1 1)", "geometry": "POINT(1 1)", "linestring": "LINESTRING(0 0,1 1)", "polygon": "POLYGON((0 0,0 1,1 1,0 0))",
 		"multipoint": "MULTIPOINT(0 0,1 1)", "multilinestring": "MULTILINESTRING((0 0,1 1))", "multipolygon": "MULTIPOLYGON(((0 0,0 1,1 1,0 0)))",
@@ -187,7 +202,7 @@ func (c column) geometry() (string, bool) {
 	return "ST_GeomFromText('" + text + "')", text != ""
 }
 
-func (c column) decimal(from number) string {
+func (c *column) decimal(from number) string {
 	whole := min(c.precision-c.scale, digitsOfNoise)
 	parts := min(c.scale, fractions)
 	fraction := fmt.Sprintf("(%s MOD %d) / %d", from.noise(), power(parts), power(parts))
@@ -208,62 +223,79 @@ func power(exponent int) int64 {
 	return result
 }
 
-func (c column) choices() []string {
+func (c *column) choices() []string {
 	return regexp.MustCompile(`'(?:[^']|'')*'`).FindAllString(c.full, -1)
 }
 
 // narrows reports whether the new type can refuse a value that the old one held.
-func (c column) narrows(after column) bool {
-	if c.full == after.full {
-		return false
-	}
-
-	limit, whole := c.ceiling()
-	limitAfter, wholeAfter := after.ceiling()
+func (c *column) narrows(after *column) bool {
+	_, whole := c.ceiling()
+	_, wholeAfter := after.ceiling()
 
 	switch {
+	case c.full == after.full:
+		return false
 	case whole && wholeAfter:
-		return limitAfter < limit || !strings.Contains(c.full, "unsigned") && strings.Contains(after.full, "unsigned")
-	case c.kind == "decimal" && after.kind == "decimal":
-		return after.scale < c.scale || after.precision-after.scale < c.precision-c.scale
+		return c.narrowsWhole(after)
 	case c.isText() && after.isText():
-		return after.length < c.length || after.kind == "json" && c.kind != "json"
-	case c.kind == after.kind && c.kind == "enum":
-		before, now := c.choices(), after.choices()
-
-		return len(now) < len(before) || !slices.Equal(before, now[:len(before)])
-	default:
+		return c.narrowsText(after)
+	case c.kind != after.kind:
 		return true
+	case c.kind == kindDecimal:
+		return c.narrowsDecimal(after)
+	default:
+		return c.kind != kindEnum || c.narrowsChoices(after)
 	}
 }
 
+func (c *column) narrowsWhole(after *column) bool {
+	limit, _ := c.ceiling()
+	limitAfter, _ := after.ceiling()
+
+	return limitAfter < limit || !c.unsigned() && after.unsigned()
+}
+
+func (c *column) narrowsText(after *column) bool {
+	return after.length < c.length || after.kind == kindJSON && c.kind != kindJSON
+}
+
+func (c *column) narrowsDecimal(after *column) bool {
+	return after.scale < c.scale || after.precision-after.scale < c.precision-c.scale
+}
+
+func (c *column) narrowsChoices(after *column) bool {
+	before, now := c.choices(), after.choices()
+
+	return len(now) < len(before) || !slices.Equal(before, now[:len(before)])
+}
+
 // fitting narrows a column to values that the new type of it takes as well.
-func (c column) fitting(after column, length int64) (column, int64) {
+func (c *column) fitting(after *column, length int64) (narrower column, fits int64) {
+	switch {
+	case c.kind == kindDecimal && after.kind == kindDecimal:
+		narrower = *c
+		narrower.precision = min(c.precision-c.scale, after.precision-after.scale) + c.scale
+
+		return narrower, length
+	case c.isText() && after.isText() && after.kind != kindJSON:
+		return *c, min(length, after.length)
+	case c.isText(), c.holdsMore(after):
+		return *after, length
+	default:
+		return *c, length
+	}
+}
+
+// holdsMore reports whether only the values of the new type are sure to fit both.
+func (c *column) holdsMore(after *column) bool {
 	limit, whole := c.ceiling()
 	limitAfter, wholeAfter := after.ceiling()
 
-	switch {
-	case whole && wholeAfter && limitAfter < limit:
-		return after, length
-	case whole && after.kind == "enum":
-		return column{kind: "enum", full: after.full, name: c.name}, length
-	case c.kind == "decimal" && after.kind == "decimal":
-		c.precision = min(c.precision-c.scale, after.precision-after.scale) + c.scale
-
-		return c, length
-	case c.isText() && after.isText():
-		if after.kind == "json" {
-			return after, length
-		}
-
-		return c, min(length, after.length)
-	case c.isText() && !after.isText(), c.kind == "enum" && after.kind == "enum" && len(after.choices()) < len(c.choices()):
-		after.name = c.name
-
-		return after, length
-	default:
-		return c, length
+	if whole {
+		return after.kind == kindEnum || wholeAfter && limitAfter < limit
 	}
+
+	return c.kind == kindEnum && after.kind == kindEnum && len(after.choices()) < len(c.choices())
 }
 
 // Rows says how many rows a table of this many bytes has.

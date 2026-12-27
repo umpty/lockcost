@@ -29,11 +29,11 @@ type Report struct {
 }
 
 // Findings counts the statements that lock for longer than the limit or fail.
-func (r Report) Findings() int {
+func (r *Report) Findings() int {
 	count := 0
 
-	for _, answer := range r.Answers {
-		if answer.Finding(r.Limit) {
+	for i := range r.Answers {
+		if r.Answers[i].Finding(r.Limit) {
 			count++
 		}
 	}
@@ -42,11 +42,11 @@ func (r Report) Findings() int {
 }
 
 // Open counts what was not judged.
-func (r Report) Open() int {
+func (r *Report) Open() int {
 	count := len(r.Unread)
 
-	for _, answer := range r.Answers {
-		if answer.Verdict == judge.Unjudged {
+	for i := range r.Answers {
+		if r.Answers[i].Verdict == judge.Unjudged {
 			count++
 		}
 	}
@@ -123,7 +123,7 @@ type note struct {
 }
 
 // JSON writes one document.
-func (r Report) JSON(out io.Writer) error {
+func (r *Report) JSON(out io.Writer) error {
 	limit, err := json.Marshal(r.Limit.Seconds())
 	if err != nil {
 		return fmt.Errorf("write the report: %w", err)
@@ -142,8 +142,8 @@ func (r Report) JSON(out io.Writer) error {
 		written.Unread = append(written.Unread, unread(line))
 	}
 
-	for _, answer := range r.Answers {
-		written.Statements = append(written.Statements, r.statement(answer))
+	for i := range r.Answers {
+		written.Statements = append(written.Statements, r.statement(&r.Answers[i]))
 	}
 
 	encoder := json.NewEncoder(out)
@@ -157,7 +157,7 @@ func (r Report) JSON(out io.Writer) error {
 	return nil
 }
 
-func (r Report) statement(answer judge.Answer) statement {
+func (r *Report) statement(answer *judge.Answer) statement {
 	written := statement{
 		Line: answer.Statement.Line, SQL: answer.Statement.OneLine(), Verdict: answer.Verdict, Finding: answer.Finding(r.Limit),
 		Stopped: append([]string{}, answer.Stopped...), Algorithm: answer.Algorithm, Lock: answer.Lock, Rewrites: answer.Rewrites, Why: answer.Why,

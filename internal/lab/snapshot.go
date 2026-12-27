@@ -73,7 +73,9 @@ func (l *Lab) keep(ctx context.Context, name sqltext.Name) (table, error) {
 	kept := table{name: name}
 
 	var ignored string
-	if err := l.admin.QueryRowContext(ctx, "SHOW CREATE TABLE "+name.String()).Scan(&ignored, &kept.create); err != nil {
+
+	err := l.admin.QueryRowContext(ctx, "SHOW CREATE TABLE "+name.String()).Scan(&ignored, &kept.create)
+	if err != nil {
 		return kept, fmt.Errorf("read the definition of %s: %w", name, err)
 	}
 
@@ -83,13 +85,13 @@ func (l *Lab) keep(ctx context.Context, name sqltext.Name) (table, error) {
 		return kept, err
 	}
 
-	for _, trigger := range triggers {
-		created, err := l.trigger(ctx, sqltext.Name{Schema: name.Schema, Table: trigger})
+	kept.triggers = make([][2]string, len(triggers))
+
+	for i, trigger := range triggers {
+		kept.triggers[i], err = l.trigger(ctx, sqltext.Name{Schema: name.Schema, Table: trigger})
 		if err != nil {
 			return kept, err
 		}
-
-		kept.triggers = append(kept.triggers, created)
 	}
 
 	kept.hidden, err = l.state(ctx, name)
@@ -153,8 +155,9 @@ func (l *Lab) state(ctx context.Context, name sqltext.Name) (Hidden, error) {
 		}
 	}
 
-	if err := l.pool.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
-		WHERE table_schema = ? AND table_name = ? AND extra NOT LIKE '%VIRTUAL GENERATED%'`, name.Schema, name.Table).Scan(&hidden.Stored); err != nil {
+	err = l.pool.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ? AND extra NOT LIKE '%VIRTUAL GENERATED%'`, name.Schema, name.Table).Scan(&hidden.Stored)
+	if err != nil {
 		return hidden, fmt.Errorf("read the state of %s: %w", name, err)
 	}
 
@@ -205,23 +208,12 @@ func (l *Lab) inside(ctx context.Context) ([]inside, error) {
 // Restore puts the tables of a snapshot back and removes what came since. The tables have no rows
 // but those that fill gives them, before their triggers are there to see it.
 func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context.Context) error) error {
-	now, err := l.Tables(ctx)
-	if err != nil {
+	if err := l.clear(ctx, snapshot.others); err != nil {
 		return err
 	}
 
-	for _, name := range now {
-		if slices.Contains(snapshot.others, name) {
-			continue
-		}
-
-		if err := each(ctx, l.admin, "DROP TABLE "+name.String()); err != nil {
-			return err
-		}
-	}
-
-	for _, kept := range snapshot.tables {
-		if err := l.rebuild(ctx, kept); err != nil {
+	for i := range snapshot.tables {
+		if err := l.rebuild(ctx, &snapshot.tables[i]); err != nil {
 			return err
 		}
 	}
@@ -232,8 +224,8 @@ func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context
 		}
 	}
 
-	for _, kept := range snapshot.tables {
-		if err := l.arm(ctx, kept); err != nil {
+	for i := range snapshot.tables {
+		if err := l.arm(ctx, &snapshot.tables[i]); err != nil {
 			return err
 		}
 	}
@@ -241,11 +233,19 @@ func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context
 	return each(ctx, l.admin, "USE "+sqltext.Quote(l.Schema))
 }
 
-// arm gives a table its triggers.
-func (l *Lab) arm(ctx context.Context, kept table) error {
-	for _, trigger := range kept.triggers {
-		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema),
-			"SET SESSION sql_mode = '"+trigger[0]+"'", trigger[1], "SET SESSION sql_mode = ''"); err != nil {
+// clear removes all tables but these.
+func (l *Lab) clear(ctx context.Context, others []sqltext.Name) error {
+	now, err := l.Tables(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, name := range now {
+		if slices.Contains(others, name) {
+			continue
+		}
+
+		if err := each(ctx, l.admin, "DROP TABLE "+name.String()); err != nil {
 			return err
 		}
 	}
@@ -253,7 +253,19 @@ func (l *Lab) arm(ctx context.Context, kept table) error {
 	return nil
 }
 
-func (l *Lab) rebuild(ctx context.Context, kept table) error {
+// arm gives a table its triggers.
+func (l *Lab) arm(ctx context.Context, kept *table) error {
+	for _, trigger := range kept.triggers {
+		mode := "SET SESSION sql_mode = '" + trigger[0] + "'"
+		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), mode, trigger[1], "SET SESSION sql_mode = ''"); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (l *Lab) rebuild(ctx context.Context, kept *table) error {
 	if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create); err != nil {
 		return err
 	}
@@ -269,8 +281,8 @@ var (
 	errState = errors.New("the table came out differently")
 )
 
-// Hide gives a table that was just loaded the state that it has in production.
-func (l *Lab) Hide(ctx context.Context, name sqltext.Name) error {
+// Match gives a table that was just loaded the state that it has in production.
+func (l *Lab) Match(ctx context.Context, name sqltext.Name) error {
 	hidden, known := l.hidden[name]
 	if !known {
 		return nil
@@ -296,30 +308,50 @@ func (l *Lab) hide(ctx context.Context, name sqltext.Name, hidden Hidden) error 
 		return fmt.Errorf("%w: it has %d columns there and %d in the schema", ErrDrift, hidden.Stored, state.Stored)
 	}
 
-	if hidden.RowFormat != "" && !strings.EqualFold(hidden.RowFormat, state.RowFormat) {
-		if err := each(ctx, l.admin, "ALTER TABLE "+name.String()+" ROW_FORMAT="+hidden.RowFormat); err != nil {
+	wanted := Hidden{
+		RowFormat: state.RowFormat, Stored: state.Stored,
+		DocumentID: hidden.DocumentID || state.DocumentID, Versions: max(hidden.Versions, state.Versions),
+	}
+
+	if hidden.RowFormat != "" {
+		wanted.RowFormat = hidden.RowFormat
+	}
+
+	err = l.convert(ctx, name, state, wanted)
+	if err != nil {
+		return err
+	}
+
+	return l.verify(ctx, name, wanted)
+}
+
+// convert takes a table from one state to another.
+func (l *Lab) convert(ctx context.Context, name sqltext.Name, state, wanted Hidden) error {
+	if !strings.EqualFold(wanted.RowFormat, state.RowFormat) {
+		if err := each(ctx, l.admin, "ALTER TABLE "+name.String()+" ROW_FORMAT="+wanted.RowFormat); err != nil {
 			return err
 		}
 	}
 
-	if hidden.DocumentID && !state.DocumentID {
+	if wanted.DocumentID && !state.DocumentID {
 		if err := l.leaveDocumentID(ctx, name); err != nil {
 			return err
 		}
 	}
 
-	if err := l.age(ctx, name, hidden.Versions-state.Versions); err != nil {
-		return err
-	}
+	return l.age(ctx, name, wanted.Versions-state.Versions)
+}
 
+// verify reads the state of a table again, because the server can undo one part of it with another.
+func (l *Lab) verify(ctx context.Context, name sqltext.Name, wanted Hidden) error {
 	made, err := l.state(ctx, name)
 	if err != nil {
 		return err
 	}
 
-	if made.DocumentID != (hidden.DocumentID || state.DocumentID) || made.Versions != max(hidden.Versions, state.Versions) ||
-		hidden.RowFormat != "" && !strings.EqualFold(hidden.RowFormat, made.RowFormat) {
-		return fmt.Errorf("%w: made %+v instead of %+v", errState, made, hidden)
+	made.RowFormat, wanted.RowFormat = strings.ToLower(made.RowFormat), strings.ToLower(wanted.RowFormat)
+	if made != wanted {
+		return fmt.Errorf("%w: %+v instead of %+v", errState, made, wanted)
 	}
 
 	return nil

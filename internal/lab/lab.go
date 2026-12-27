@@ -67,7 +67,11 @@ func Prepare(ctx context.Context, server *Server, schema string, hidden map[sqlt
 		return nil, fmt.Errorf("open a session: %w", err)
 	}
 
-	return lab, lab.loose(ctx)
+	if err := lab.loose(ctx); err != nil {
+		return nil, err
+	}
+
+	return lab, nil
 }
 
 // loose lets the administrating session build what an older server or another mode allowed.
@@ -142,14 +146,9 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 		return each(ctx, l.admin, "CREATE DATABASE IF NOT EXISTS "+sqltext.Quote(schema))
 	}
 
-	switch change.Kind {
-	case sqltext.Insert, sqltext.Write, sqltext.Transaction, sqltext.Read, sqltext.Optimize:
+	if slices.Contains([]sqltext.Kind{sqltext.Insert, sqltext.Write, sqltext.Transaction, sqltext.Read, sqltext.Optimize}, change.Kind) ||
+		change.Kind == sqltext.Unknown && !statement.Builds() {
 		return nil
-	case sqltext.Unknown:
-		if !statement.Builds() {
-			return nil
-		}
-	default:
 	}
 
 	return each(ctx, l.admin, statement.Text)
@@ -186,23 +185,33 @@ func (l *Lab) Tables(ctx context.Context) ([]sqltext.Name, error) {
 		WHERE table_type LIKE '%BASE TABLE' OR table_type LIKE 'SYSTEM VERSIONED' ORDER BY 1, 2`)
 }
 
-// Find returns the name of a table or view as the server spells it.
-func (l *Lab) Find(ctx context.Context, name sqltext.Name) (found sqltext.Name, view, exists bool, err error) {
-	name = l.Full(name)
+// Found is what a name stands for.
+type Found struct {
+	// Name is how the server spells it.
+	Name   sqltext.Name
+	View   bool
+	Exists bool
+}
+
+// Find looks for a table or a view.
+func (l *Lab) Find(ctx context.Context, name sqltext.Name) (Found, error) {
+	found := Found{Name: l.Full(name)}
 
 	var kind string
 
-	err = l.pool.QueryRowContext(ctx, `SELECT table_schema, table_name, table_type FROM information_schema.tables
-		WHERE table_schema = ? AND table_name = ?`, name.Schema, name.Table).Scan(&found.Schema, &found.Table, &kind)
+	err := l.pool.QueryRowContext(ctx, `SELECT table_schema, table_name, table_type FROM information_schema.tables
+		WHERE table_schema = ? AND table_name = ?`, found.Name.Schema, found.Name.Table).Scan(&found.Name.Schema, &found.Name.Table, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return name, false, false, nil
+		return found, nil
 	}
 
 	if err != nil {
-		return name, false, false, fmt.Errorf("find %s: %w", name, err)
+		return found, fmt.Errorf("find %s: %w", found.Name, err)
 	}
 
-	return found, kind == "VIEW", true, nil
+	found.View, found.Exists = kind == "VIEW", true
+
+	return found, nil
 }
 
 // TableOfTrigger returns the table that a trigger belongs to.
@@ -252,7 +261,7 @@ func (l *Lab) names(ctx context.Context, query string, arguments ...any) ([]sqlt
 			return nil, fmt.Errorf("ask the scratch server: %w", err)
 		}
 
-		if !slices.Contains([]string{"mysql", "information_schema", "performance_schema", "sys", helperSchema}, found.Schema) {
+		if !slices.Contains([]string{system, "information_schema", "performance_schema", "sys", helperSchema}, found.Schema) {
 			names = append(names, found)
 		}
 	}

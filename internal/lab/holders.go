@@ -28,6 +28,15 @@ type Wait struct {
 	Writes bool
 }
 
+// Use is what a session does with a table.
+type Use string
+
+// Reading leaves the rows as they are. Writing locks one.
+const (
+	Reading Use = "reading"
+	Writing Use = "writing"
+)
+
 type holder struct {
 	table   sqltext.Name
 	session *sql.Conn
@@ -36,88 +45,115 @@ type holder struct {
 
 // Holders runs a statement while a transaction is open on each of the tables, and ends each one
 // when the statement turns out to wait for it.
-func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Name, writes bool) (waits []Wait, refused, err error) {
-	var holders []holder
+func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Name, use Use) (waits []Wait, refused, err error) {
+	holders, err := l.hold(ctx, tables, use)
 
-	defer func() {
-		for _, left := range holders {
-			err = errors.Join(err, left.release(ctx))
-		}
-	}()
+	defer func() { err = errors.Join(err, releaseAll(ctx, holders)) }()
 
-	for _, table := range tables {
-		if _, view, _, err := l.Find(ctx, table); err != nil {
-			return nil, nil, err
-		} else if view && writes {
-			continue
-		}
-
-		opened, err := l.hold(ctx, table, writes)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		holders = append(holders, opened)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	done := make(chan error, 1)
 
-	go func() {
-		_, err := l.move(ctx, statement)
-		done <- err
-	}()
+	go func() { done <- l.attempt(ctx, statement) }()
 
-	moved := time.Now()
-
-	for {
+	for moved := time.Now(); ; {
 		select {
 		case refused := <-done:
-			return waits, refused, ctx.Err() //nolint:wrapcheck // the caller knows its own context
+			return waits, refused, ctx.Err()
 		case <-time.After(poll):
 		}
 
-		blocking, err := l.blocking(ctx)
+		var released []Wait
+
+		released, holders, err = l.yield(ctx, holders, use)
+		if err == nil && len(holders) > 0 && time.Since(moved) > stuckAfter {
+			err = ErrStuck
+		}
+
 		if err != nil {
 			l.interrupt(ctx, done)
 
 			return waits, nil, err
 		}
 
-		for _, number := range blocking {
-			at := slices.IndexFunc(holders, func(h holder) bool { return h.number == number })
-			if at < 0 {
-				continue
-			}
-
-			waits = append(waits, Wait{Table: holders[at].table, Writes: writes})
-			released := holders[at]
-			holders = slices.Delete(holders, at, at+1)
-			moved = time.Now()
-
-			if err := released.release(ctx); err != nil {
-				l.interrupt(ctx, done)
-
-				return waits, nil, err
-			}
-		}
-
-		if len(holders) > 0 && time.Since(moved) > stuckAfter {
-			l.interrupt(ctx, done)
-
-			return waits, nil, ErrStuck
+		if len(released) > 0 {
+			moved, waits = time.Now(), append(waits, released...)
 		}
 	}
+}
+
+func (l *Lab) attempt(ctx context.Context, statement string) error {
+	_, err := l.move(ctx, statement)
+
+	return err
+}
+
+func releaseAll(ctx context.Context, holders []holder) error {
+	problems := make([]error, 0, len(holders))
+	for _, left := range holders {
+		problems = append(problems, left.release(ctx))
+	}
+
+	return errors.Join(problems...)
+}
+
+// yield ends the transactions that the statement waits for now, and returns which those were and which are left.
+func (l *Lab) yield(ctx context.Context, holders []holder, use Use) (released []Wait, left []holder, err error) {
+	blocking, err := l.blocking(ctx)
+	if err != nil {
+		return nil, holders, err
+	}
+
+	for _, held := range holders {
+		if !slices.Contains(blocking, held.number) {
+			left = append(left, held)
+
+			continue
+		}
+
+		released = append(released, Wait{Table: held.table, Writes: use == Writing})
+		err = errors.Join(err, held.release(ctx))
+	}
+
+	return released, left, err
+}
+
+// hold opens a transaction on each of the tables. A view cannot be held for writing.
+func (l *Lab) hold(ctx context.Context, tables []sqltext.Name, use Use) ([]holder, error) {
+	var holders []holder
+
+	for _, table := range tables {
+		found, err := l.Find(ctx, table)
+		if err != nil {
+			return holders, err
+		}
+
+		if found.View && use == Writing {
+			continue
+		}
+
+		opened, err := l.open(ctx, table, use)
+		if err != nil {
+			return holders, err
+		}
+
+		holders = append(holders, opened)
+	}
+
+	return holders, nil
 }
 
 // interrupt ends the statement that runs and waits until it is gone.
 func (l *Lab) interrupt(ctx context.Context, done <-chan error) {
 	_, _ = l.pool.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("KILL QUERY %d", l.movers)) //nolint:errcheck // it may have ended by itself
 
-	<-done
+	<-done //nolint:errcheck // it is the error of having been stopped
 }
 
-// hold opens a transaction that read a table, or that also locked a row and was ready to write.
-func (l *Lab) hold(ctx context.Context, table sqltext.Name, writes bool) (holder, error) {
+// open starts a transaction that read a table, or that also locked a row and was ready to write.
+func (l *Lab) open(ctx context.Context, table sqltext.Name, use Use) (holder, error) {
 	session, err := l.session(ctx, l.Schema)
 	if err != nil {
 		return holder{}, err
@@ -125,9 +161,10 @@ func (l *Lab) hold(ctx context.Context, table sqltext.Name, writes bool) (holder
 
 	opened := holder{table: table, session: session}
 
-	steps := []string{"START TRANSACTION", "SELECT * FROM " + table.String() + " LIMIT 1"}
-	if writes {
-		steps = append(steps, "SELECT * FROM "+table.String()+" LIMIT 1 FOR UPDATE", "DELETE FROM "+table.String()+" WHERE 1 = 0")
+	steps := []string{"START TRANSACTION", everything(table) + " LIMIT 1"}
+	if use == Writing {
+		steps = append(steps,
+			everything(table)+" LIMIT 1 FOR UPDATE", "DELETE FROM "+table.String()+" WHERE 1 = 0")
 	}
 
 	for _, step := range steps {

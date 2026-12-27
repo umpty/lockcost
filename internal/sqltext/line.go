@@ -9,17 +9,22 @@ import (
 // OneLine writes the statement on one line, without comments. Values in it are left out, unless
 // the statement is about the definition of a table.
 func (s Statement) OneLine() string {
-	line, _ := s.line(slices.Contains([]Kind{Write, Insert, Unknown, Session}, s.Read().Kind))
+	var masked []kind
+	if slices.Contains([]Kind{Write, Insert, Unknown, Session}, s.Read().Kind) {
+		masked = append(masked, text)
+	}
+
+	line, _ := s.line(masked...)
 
 	return line
 }
 
 // Runnable writes the statement on one line that does the same. It returns false when that cannot be done.
 func (s Statement) Runnable() (string, bool) {
-	return s.line(false)
+	return s.line()
 }
 
-func (s Statement) line(masked bool) (string, bool) {
+func (s Statement) line(masked ...kind) (string, bool) {
 	var line strings.Builder
 
 	same := true
@@ -36,7 +41,7 @@ func (s Statement) line(masked bool) (string, bool) {
 			same = false
 		}
 
-		if masked && t.kind == text {
+		if slices.Contains(masked, t.kind) {
 			written = "'...'"
 		}
 

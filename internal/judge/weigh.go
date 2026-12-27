@@ -68,11 +68,11 @@ func (j *Judge) ways(asked sqltext.Clauses) []sqltext.Clauses {
 	var allowed []sqltext.Clauses
 
 	for _, way := range ways {
-		if asked.Algorithm != "" && asked.Algorithm != "DEFAULT" && asked.Algorithm != way.Algorithm {
+		if set(asked.Algorithm) && asked.Algorithm != way.Algorithm {
 			continue
 		}
 
-		if asked.Lock != "" && asked.Lock != "DEFAULT" {
+		if set(asked.Lock) {
 			way.Lock = asked.Lock
 		}
 
@@ -83,6 +83,9 @@ func (j *Judge) ways(asked sqltext.Clauses) []sqltext.Clauses {
 
 	return allowed
 }
+
+// set reports whether a clause leaves the server no choice.
+func set(value string) bool { return value != "" && value != "DEFAULT" }
 
 // ask tries the ways on empty tables until the server takes one, and keeps what it said about the others.
 func (j *Judge) ask(ctx context.Context, statement sqltext.Statement, about *subject, ways []sqltext.Clauses) (word, error) {
@@ -137,7 +140,7 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 		return err
 	}
 
-	seen, err := j.measure(ctx, about, said)
+	seen, err := j.measure(ctx, about, &said)
 	if err != nil && !errors.Is(err, lab.ErrRows) && !errors.Is(err, errRefused) {
 		return err
 	}
@@ -146,7 +149,7 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 		answer.Unmeasured = err.Error()
 	}
 
-	if seen.contradicts(said) {
+	if seen.contradicts(&said) {
 		// The statement as it was written takes another way than the best one, by a setting of the server.
 		if said, err = j.ask(ctx, answer.Statement, about, j.ways(sqltext.Clauses{Algorithm: byCopy})); err != nil {
 			return err
@@ -155,14 +158,15 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 		said.guard = ""
 	}
 
-	decide(answer, said, seen)
+	decide(answer, &said, seen)
 
-	if err := j.doubt(ctx, answer, about); err != nil {
+	err = j.doubt(ctx, answer, about)
+	if err != nil {
 		return err
 	}
 
 	j.estimate(answer, about, seen)
-	j.note(answer, about, seen)
+	j.note(answer, about)
 
 	return nil
 }
@@ -222,23 +226,23 @@ type sight struct {
 	grown      int64
 }
 
-func (s sight) last() lab.Run {
+func (s *sight) last() *lab.Run {
 	if len(s.runs) == 0 {
-		return lab.Run{}
+		return &lab.Run{}
 	}
 
-	return s.runs[len(s.runs)-1]
+	return &s.runs[len(s.runs)-1]
 }
 
-func (s sight) contradicts(said word) bool {
+func (s *sight) contradicts(said *word) bool {
 	last := s.last()
 
 	return said.known && (last.Copied > 0 && said.clauses.Algorithm != byCopy || last.Rebuilt && said.clauses.Algorithm == instant)
 }
 
 // grows reports whether the time goes up with the size of the table.
-func (s sight) grows() bool {
-	if len(s.runs) < 2 {
+func (s *sight) grows() bool {
+	if len(s.runs) <= 1 {
 		return len(s.runs) == 1 && s.runs[0].Took > brief
 	}
 
@@ -248,34 +252,31 @@ func (s sight) grows() bool {
 }
 
 // measure runs the statement on made-up rows, in two sizes, while others read and write.
-func (j *Judge) measure(ctx context.Context, about *subject, said word) (sight, error) {
-	var seen sight
+func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight, error) {
+	seen := &sight{}
+	size := j.size(about)
 
-	plan := j.plan(about)
-
-	for i, rows := range plan.rows {
-		run, bytes, made, err := j.once(ctx, about, plan, rows)
+	for _, rows := range size.rows {
+		once, err := j.once(ctx, about, size, rows)
 		if err != nil {
 			return seen, err
 		}
 
 		// Another program on the same machine can stop everything for a moment. A lock does it each time.
-		if stood(run, false) > 0 && (!said.known || said.clauses.Lock == none || said.clauses.Algorithm == instant) {
-			again, _, _, err := j.once(ctx, about, plan, rows)
+		if len(stopped(&once.run, lab.Writing)) > 0 && !said.locks() {
+			again, err := j.once(ctx, about, size, rows)
 			if err != nil {
 				return seen, err
 			}
 
-			if len(stopped(again, false)) < len(stopped(run, false)) || again.Took < run.Took {
-				run = again
+			if len(stopped(&again.run, lab.Writing)) < len(stopped(&once.run, lab.Writing)) || again.run.Took < once.run.Took {
+				once = again
 			}
 		}
 
-		seen.runs, seen.rows, seen.bytes = append(seen.runs, run), append(seen.rows, made), append(seen.bytes, bytes)
-		seen.operations, seen.moved, seen.grown = run.Operations, run.Bytes, run.Grown
+		seen.add(once)
 
-		still := said.known && said.clauses.Algorithm == instant && run.Took < tellable && !run.Rebuilt && run.Copied == 0
-		if i == 0 && still || run.Took > enough {
+		if once.run.Took > enough || said.still(&once.run) {
 			break
 		}
 	}
@@ -283,48 +284,75 @@ func (j *Judge) measure(ctx context.Context, about *subject, said word) (sight, 
 	return seen, nil
 }
 
+// locks reports whether the server says that others have to wait.
+func (w *word) locks() bool {
+	return w.known && w.clauses.Lock != none && w.clauses.Algorithm != instant
+}
+
+// still reports whether a run confirms that only the definition changed, so that more rows make no difference.
+func (w *word) still(run *lab.Run) bool {
+	return w.known && w.clauses.Algorithm == instant && run.Took < tellable && !run.Rebuilt && run.Copied == 0
+}
+
+// trial is one run with the tables that were made for it.
+type trial struct {
+	run   lab.Run
+	rows  int64
+	bytes int64
+}
+
+func (s *sight) add(once *trial) {
+	s.runs, s.rows, s.bytes = append(s.runs, once.run), append(s.rows, once.rows), append(s.bytes, once.bytes)
+	s.operations, s.moved, s.grown = once.run.Operations, once.run.Bytes, once.run.Grown
+}
+
 // once fills the tables anew and runs the statement on them.
-func (j *Judge) once(ctx context.Context, about *subject, plan plan, rows int64) (run lab.Run, bytes, made int64, err error) {
-	if err := j.lab.Buffer(ctx, wideBuffer); err != nil {
-		return run, 0, 0, err //nolint:wrapcheck // the lab says what it did
+func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int64) (*trial, error) {
+	made := &trial{}
+
+	err := j.lab.Buffer(ctx, wideBuffer)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
 	fill := func(ctx context.Context) error {
-		made, err = j.rows(ctx, about, plan, rows)
+		made.rows, err = j.rows(ctx, about, size, rows)
 
 		return err
 	}
 
-	if err := j.lab.Restore(ctx, about.kept, fill); err != nil {
-		return run, 0, 0, err //nolint:wrapcheck // the lab says what it did
+	err = j.lab.Restore(ctx, about.kept, fill)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if bytes, err = j.lab.Size(ctx, plan.table); err != nil {
-		return run, 0, 0, err //nolint:wrapcheck // the lab says what it did
+	if made.bytes, err = j.lab.Size(ctx, size.table); err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if plan.ratio > 1 {
-		if err := j.lab.Buffer(ctx, max(leastBuffer, min(wideBuffer, int64(float64(bytes)/plan.ratio)))); err != nil {
-			return run, 0, 0, err //nolint:wrapcheck // the lab says what it did
+	if size.ratio > 1 {
+		buffer := max(leastBuffer, min(wideBuffer, int64(float64(made.bytes)/size.ratio)))
+		err = j.lab.Buffer(ctx, buffer)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the lab says what it did
 		}
 	}
 
-	run, err = j.lab.Run(ctx, about.text, j.watched(about))
-	if err != nil {
-		return run, 0, 0, err //nolint:wrapcheck // the lab says what it did
+	if made.run, err = j.lab.Run(ctx, about.text, watched(about)); err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if run.Refused != nil {
-		return run, 0, 0, fmt.Errorf("%w: %s", errRefused, lab.Said(run.Refused))
+	if made.run.Refused != nil {
+		return nil, fmt.Errorf("%w: %s", errRefused, lab.Said(made.run.Refused))
 	}
 
-	after, err := j.lab.Size(ctx, plan.table)
-	run.Grown = after - bytes
+	after, err := j.lab.Size(ctx, size.table)
+	made.run.Grown = after - made.bytes
 
-	return run, bytes, made, err //nolint:wrapcheck // the lab says what it did
+	return made, err //nolint:wrapcheck // the lab says what it did
 }
 
-func (j *Judge) watched(about *subject) []sqltext.Name {
+func watched(about *subject) []sqltext.Name {
 	var watched []sqltext.Name
 
 	for _, name := range about.all() {
@@ -336,7 +364,7 @@ func (j *Judge) watched(about *subject) []sqltext.Name {
 	return watched
 }
 
-func (j *Judge) rows(ctx context.Context, about *subject, plan plan, rows int64) (int64, error) {
+func (j *Judge) rows(ctx context.Context, about *subject, size *sizing, rows int64) (int64, error) {
 	counts := map[sqltext.Name]int64{}
 
 	for _, name := range about.around {
@@ -346,10 +374,10 @@ func (j *Judge) rows(ctx context.Context, about *subject, plan plan, rows int64)
 
 		count := int64(fewRows)
 		if len(about.around) <= mostTables {
-			count = max(count, min(rows*half, int64(float64(rows)*j.share(name, plan))))
+			count = max(count, min(rows*half, int64(float64(rows)*j.share(name, size))))
 		}
 
-		made, err := j.lab.Fill(ctx, lab.Filling{Table: name, Rows: count, Shape: about.before[name], Shapes: about.before, Parents: counts})
+		made, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: count, Shape: about.before[name], Shapes: about.before, Parents: counts})
 		if err != nil && !errors.Is(err, lab.ErrRows) {
 			return 0, err //nolint:wrapcheck // the lab says what it did
 		}
@@ -357,23 +385,23 @@ func (j *Judge) rows(ctx context.Context, about *subject, plan plan, rows int64)
 		counts[name] = made
 	}
 
-	return j.lab.Fill(ctx, lab.Filling{ //nolint:wrapcheck // the lab says what it did
-		Table: plan.table, Rows: rows, RowBytes: plan.rowBytes, Shape: about.before[plan.table], After: about.after[plan.table],
+	return j.lab.Fill(ctx, &lab.Filling{ //nolint:wrapcheck // the lab says what it did
+		Table: size.table, Rows: rows, RowBytes: size.rowBytes, Shape: about.before[size.table], After: about.after[size.table],
 		Shapes: about.before, Parents: counts,
 	})
 }
 
 // share is how many rows another table has for each row of the one that is measured.
-func (j *Judge) share(name sqltext.Name, plan plan) float64 {
-	if j.facts == nil || plan.real.Rows == 0 {
+func (j *Judge) share(name sqltext.Name, size *sizing) float64 {
+	if j.facts == nil || size.real.Rows == 0 {
 		return 1.0 / fewRows
 	}
 
-	return float64(j.facts.Tables[name.Table].Rows) / float64(plan.real.Rows)
+	return float64(j.facts.Tables[name.Table].Rows) / float64(size.real.Rows)
 }
 
-func growth(seen sight) float64 {
-	if len(seen.runs) < 2 || seen.rows[1] <= seen.rows[0] || seen.runs[0].Took <= 0 {
+func growth(seen *sight) float64 {
+	if len(seen.runs) <= 1 || seen.rows[1] <= seen.rows[0] || seen.runs[0].Took <= 0 {
 		return mostGrowth
 	}
 
@@ -382,13 +410,13 @@ func growth(seen sight) float64 {
 	return max(0, min(mostGrowth, exponent-1))
 }
 
-// stopped lists the tables on which a writer, or a reader, stood still for most of a run.
-func stopped(run lab.Run, reads bool) []string {
+// stopped lists the tables on which others stood still for most of a run.
+func stopped(run *lab.Run, use lab.Use) []string {
 	var tables []string
 
 	for _, stall := range run.Stalls {
 		waited := stall.Writes
-		if reads {
+		if use == lab.Reading {
 			waited = stall.Reads
 		}
 
@@ -399,5 +427,3 @@ func stopped(run lab.Run, reads bool) []string {
 
 	return tables
 }
-
-func stood(run lab.Run, reads bool) int { return len(stopped(run, reads)) }

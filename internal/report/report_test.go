@@ -14,6 +14,8 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
+const table = "orders"
+
 func statement(t *testing.T, text string) sqltext.Statement {
 	t.Helper()
 
@@ -25,16 +27,16 @@ func statement(t *testing.T, text string) sqltext.Statement {
 	return read
 }
 
-func locked(t *testing.T) report.Report {
+func locked(t *testing.T) *report.Report {
 	t.Helper()
 
-	orders := sqltext.Name{Schema: "shop", Table: "orders"}
+	orders := sqltext.Name{Schema: "shop", Table: table}
 
-	return report.Report{
+	return &report.Report{
 		Server: "mysql:8.4.13", Version: "8.4.13", Production: "8.4.13", Oldest: 3 * time.Minute, Limit: time.Second,
 		Answers: []judge.Answer{
 			{
-				Statement: statement(t, "ALTER TABLE orders MODIFY total BIGINT"), Verdict: judge.WritesWait, Stopped: []string{"orders"},
+				Statement: statement(t, "ALTER TABLE orders MODIFY total BIGINT"), Verdict: judge.WritesWait, Stopped: []string{table},
 				Algorithm: "COPY", Lock: "SHARED", Rewrites: true, Why: "Cannot change column type INPLACE", Waits: []lab.Wait{{Table: orders}},
 				Time: &judge.Range{Low: 40 * time.Second, High: 10 * time.Minute}, Disk: 5 << 30,
 				Measured: []judge.Measurement{{Rows: 1234567, Bytes: 64 << 20, Took: 2 * time.Second}},
@@ -50,7 +52,7 @@ func locked(t *testing.T) report.Report {
 			{Statement: statement(t, "CREATE TABLE fresh (id INT)"), Verdict: judge.Free},
 			{Statement: statement(t, "OPTIMIZE TABLE orders"), Verdict: judge.Online, Unmeasured: "because the size is not known"},
 			{
-				Statement: statement(t, "ALTER TABLE orders FORCE, LOCK=EXCLUSIVE"), Verdict: judge.AllWait, Stopped: []string{"orders"},
+				Statement: statement(t, "ALTER TABLE orders FORCE, LOCK=EXCLUSIVE"), Verdict: judge.AllWait, Stopped: []string{table},
 				Time: &judge.Range{Low: time.Millisecond, High: 2 * time.Millisecond},
 			},
 		},
@@ -149,7 +151,7 @@ func TestSaysWhenProductionWasNotAsked(t *testing.T) {
 
 	var text, document strings.Builder
 
-	found := report.Report{Server: "db:3306", Version: "11.8.10-MariaDB", Limit: time.Second}
+	found := &report.Report{Server: "db:3306", Version: "11.8.10-MariaDB", Limit: time.Second}
 	if err := errors.Join(found.Text(&text, false), found.JSON(&document)); err != nil {
 		t.Fatal(err)
 	}

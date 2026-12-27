@@ -1,10 +1,20 @@
 package sqltext_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+const (
+	one      = "SELECT 1"
+	two      = "SELECT 2"
+	altersA  = "alter table a"
+	unknown  = "unknown"
+	filtered = "write filtered"
+	guarded  = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
 )
 
 func mysql() sqltext.Dialect { return sqltext.Dialect{Version: 80413} }
@@ -28,23 +38,25 @@ func TestSplitsLikeTheClient(t *testing.T) {
 	for script, want := range map[string][]string{
 		"":                                   nil,
 		" ;; -- nothing\n;":                  nil,
-		"SELECT 1":                           {"SELECT 1"},
-		"SELECT 1; SELECT 2;":                {"SELECT 1", "SELECT 2"},
+		one:                                  {one},
+		"SELECT 1; SELECT 2;":                {one, two},
 		"SELECT ';', \"a;\", `b;` ; SET a=1": {"SELECT ';', \"a;\", `b;`", "SET a=1"},
 		"SELECT 'it''s;' ; SELECT 'a\\';b'":  {"SELECT 'it''s;'", "SELECT 'a\\';b'"},
-		"-- a; b\nSELECT 1 # c;\n;SELECT 2":  {"SELECT 1", "SELECT 2"},
-		"SELECT 1--1; SELECT 2":              {"SELECT 1--1", "SELECT 2"},
+		"-- a; b\nSELECT 1 # c;\n;SELECT 2":  {one, two},
+		"SELECT 1--1; SELECT 2":              {"SELECT 1--1", two},
 		"/* a; */ SELECT /* ; */ 1;":         {"SELECT /* ; */ 1"},
 		"DELIMITER //\nCREATE TRIGGER a BEGIN SELECT 1; END//\ndelimiter ;\nSELECT 2;": {
-			"CREATE TRIGGER a BEGIN SELECT 1; END", "SELECT 2",
+			"CREATE TRIGGER a BEGIN SELECT 1; END", two,
 		},
 		"DELIMITER $$\nBEGIN; END$$\n":                             {"BEGIN; END"},
 		"/*!40101 SET NAMES utf8 */;SELECT '/*'; SELECT 3":         {"/*!40101 SET NAMES utf8 */", "SELECT '/*'", "SELECT 3"},
-		"/*!99999 SELECT 9 */; SELECT 1":                           {"SELECT 1"},
-		"CREATE /*!50017 DEFINER=a */ /*!50003 VIEW v */;SELECT 1": {"CREATE /*!50017 DEFINER=a */ /*!50003 VIEW v */", "SELECT 1"},
+		"/*!99999 SELECT 9 */; SELECT 1":                           {one},
+		"CREATE /*!50017 DEFINER=a */ /*!50003 VIEW v */;SELECT 1": {"CREATE /*!50017 DEFINER=a */ /*!50003 VIEW v */", one},
 	} {
-		var got []string
-		for _, statement := range split(t, script, mysql()) {
+		statements := split(t, script, mysql())
+		got := make([]string, 0, len(statements))
+
+		for _, statement := range statements {
 			got = append(got, statement.Text)
 		}
 
@@ -101,85 +113,88 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a ADD b INT":                                      "alter table a",
+		"ALTER TABLE a ADD b INT":                                      altersA,
 		"alter table `my db`.`a``b` add b int":                         "alter table my db.a`b",
-		"ALTER ONLINE IGNORE TABLE IF EXISTS a WAIT 5 ADD b INT":       "alter table a",
+		"ALTER ONLINE IGNORE TABLE IF EXISTS a WAIT 5 ADD b INT":       altersA,
 		"ALTER TABLE a RENAME TO b, ADD c INT":                         "alter table a > b",
 		"ALTER TABLE a ADD c INT, RENAME x.b":                          "alter table a > x.b",
-		"ALTER TABLE a RENAME COLUMN b TO c":                           "alter table a",
-		"ALTER TABLE a ADD CONSTRAINT c CHECK (b in (1, RENAME))":      "alter table a",
-		"ALTER DATABASE a CHARACTER SET utf8mb4":                       "unknown",
-		"ALTER TABLE":                                                  "unknown",
+		"ALTER TABLE a RENAME COLUMN b TO c":                           altersA,
+		"ALTER TABLE a ADD CONSTRAINT c CHECK (b in (1, RENAME))":      altersA,
+		"ALTER DATABASE a CHARACTER SET utf8mb4":                       unknown,
+		"ALTER TABLE":                                                  unknown,
 		"CREATE UNIQUE INDEX i USING BTREE ON a (b)":                   "create index a",
 		"CREATE INDEX IF NOT EXISTS i ON x.a (b)":                      "create index x.a",
 		"CREATE TABLE IF NOT EXISTS a (b INT)":                         "create table a",
 		"CREATE TABLE a AS SELECT 1":                                   "create table a copies",
-		"CREATE OR REPLACE TABLE a (b INT)":                            "unknown",
-		"CREATE TEMPORARY TABLE a (b INT)":                             "unknown",
+		"CREATE OR REPLACE TABLE a (b INT)":                            unknown,
+		"CREATE TEMPORARY TABLE a (b INT)":                             unknown,
 		"CREATE DEFINER=`a`@`b` TRIGGER t BEFORE INSERT ON a FOR EACH": "create trigger a",
 		"CREATE OR REPLACE ALGORITHM=MERGE VIEW v AS SELECT 1":         "create view v",
-		"CREATE PROCEDURE p() SELECT 1":                                "unknown",
-		"CREATE":                                                       "unknown",
+		"CREATE PROCEDURE p() SELECT 1":                                unknown,
+		"CREATE":                                                       unknown,
 		"DROP INDEX i ON a":                                            "drop index a",
 		"DROP TABLE IF EXISTS a, x.b CASCADE":                          "drop table a x.b",
 		"DROP VIEW v, w":                                               "drop view v w",
 		"DROP TRIGGER IF EXISTS t":                                     "drop trigger t",
-		"DROP DATABASE a":                                              "unknown",
+		"DROP DATABASE a":                                              unknown,
 		"RENAME TABLE a TO b, c WAIT 1 TO d, e NOWAIT TO f":            "rename table a > b c > d e > f",
-		"RENAME TABLE a":                                               "unknown",
-		"RENAME TABLE a TO":                                            "unknown",
-		"RENAME TABLE":                                                 "unknown",
-		"RENAME USER a TO b":                                           "unknown",
+		"RENAME TABLE a":                                               unknown,
+		"RENAME TABLE a TO":                                            unknown,
+		"RENAME TABLE":                                                 unknown,
+		"RENAME USER a TO b":                                           unknown,
 		"TRUNCATE a":                                                   "truncate a",
 		"TRUNCATE TABLE a":                                             "truncate a",
 		"OPTIMIZE LOCAL TABLE a, b":                                    "optimize a b",
 		"INSERT INTO a (b) VALUES (1)":                                 "insert a",
-		"INSERT INTO a SELECT * FROM b":                                "write filtered",
-		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1":         "write filtered",
-		"REPLACE INTO a VALUES (1)":                                    "write filtered",
+		"INSERT INTO a SELECT * FROM b":                                filtered,
+		"INSERT INTO a VALUES (1) ON DUPLICATE KEY UPDATE b=1":         filtered,
+		"REPLACE INTO a VALUES (1)":                                    filtered,
 		"UPDATE a SET b=1":                                             "write",
-		"DELETE FROM a WHERE b=1":                                      "write filtered",
-		"WITH c AS (SELECT 1) DELETE FROM a":                           "write filtered",
+		"DELETE FROM a WHERE b=1":                                      filtered,
+		"WITH c AS (SELECT 1) DELETE FROM a":                           filtered,
 		"WITH c AS (SELECT 1) SELECT * FROM c":                         "read",
 		"SET NAMES utf8mb4":                                            "session",
 		"SET FOREIGN_KEY_CHECKS=0":                                     "session",
-		"SET GLOBAL a=1":                                               "unknown",
-		"SET @@GLOBAL.a=1":                                             "unknown",
-		"SET a=(SELECT 1)":                                             "unknown",
-		"SET old_alter_table=1":                                        "unknown",
+		"SET GLOBAL a=1":                                               unknown,
+		"SET @@GLOBAL.a=1":                                             unknown,
+		"SET a=(SELECT 1)":                                             unknown,
+		"SET old_alter_table=1":                                        unknown,
 		"USE shop":                                                     "use shop",
 		"BEGIN":                                                        "transaction",
-		"SELECT 1":                                                     "read",
-		"SELECT 1 FOR UPDATE":                                          "unknown",
-		"SELECT 1 INTO OUTFILE 'a'":                                    "unknown",
-		"LOCK TABLES a WRITE":                                          "unknown",
-		"CALL p()":                                                     "unknown",
-		"GRANT ALL ON a TO b":                                          "unknown",
-		"/*!40000 ALTER TABLE `a` DISABLE KEYS */":                     "alter table a",
+		one:                                                            "read",
+		"SELECT 1 FOR UPDATE":                                          unknown,
+		"SELECT 1 INTO OUTFILE 'a'":                                    unknown,
+		"LOCK TABLES a WRITE":                                          unknown,
+		"CALL p()":                                                     unknown,
+		"GRANT ALL ON a TO b":                                          unknown,
+		"/*!40000 ALTER TABLE `a` DISABLE KEYS */":                     altersA,
 	} {
-		change := split(t, script, mysql())[0].Read()
-
-		got := string(change.Kind)
-		for _, target := range change.Targets {
-			got += " " + plain(target)
-
-			if to, renamed := change.Renames[target]; renamed {
-				got += " > " + plain(to)
-			}
-		}
-
-		if change.Copies {
-			got += " copies"
-		}
-
-		if change.Filtered {
-			got += " filtered"
-		}
-
-		if got != want {
+		if got := summary(split(t, script, mysql())[0].Read()); got != want {
 			t.Errorf("%s: got %q, want %q", script, got, want)
 		}
 	}
+}
+
+func summary(change sqltext.Change) string {
+	parts := []string{string(change.Kind)}
+
+	for _, target := range change.Targets {
+		parts = append(parts, plain(target))
+
+		if to, renamed := change.Renames[target]; renamed {
+			parts = append(parts, ">", plain(to))
+		}
+	}
+
+	if change.Copies {
+		parts = append(parts, "copies")
+	}
+
+	if change.Filtered {
+		parts = append(parts, "filtered")
+	}
+
+	return strings.Join(parts, " ")
 }
 
 func plain(name sqltext.Name) string {
@@ -194,9 +209,9 @@ func TestPutsTheClausesWhereTheServerTakesThem(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a ADD b INT -- why":                                 "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y",
-		"ALTER TABLE a ADD b INT, ALGORITHM=COPY":                        "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y",
-		"ALTER TABLE a ALGORITHM INPLACE, LOCK = NONE, ADD b INT":        "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y",
+		"ALTER TABLE a ADD b INT -- why":                                 guarded,
+		"ALTER TABLE a ADD b INT, ALGORITHM=COPY":                        guarded,
+		"ALTER TABLE a ALGORITHM INPLACE, LOCK = NONE, ADD b INT":        guarded,
 		"ALTER TABLE a ADD lock INT, DROP algorithm":                     "ALTER TABLE a ADD lock INT, DROP algorithm, ALGORITHM=X, LOCK=Y",
 		"ALTER TABLE a ADD PARTITION (PARTITION b VALUES LESS THAN (1))": "ALTER TABLE a ALGORITHM=X, LOCK=Y, ADD PARTITION (PARTITION b VALUES LESS THAN (1))",
 		"ALTER TABLE a REMOVE PARTITIONING":                              "ALTER TABLE a ALGORITHM=X, LOCK=Y REMOVE PARTITIONING",
@@ -228,20 +243,81 @@ func TestSeesTheClausesThatAreAsked(t *testing.T) {
 	}
 }
 
+func TestFindsRowsByOneValueEach(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"UPDATE a SET b=1 WHERE id = 5":                  "id",
+		"UPDATE a SET b=1 WHERE a.id='x' AND `c`=2":      "id c",
+		"DELETE FROM a WHERE id = 5 LIMIT 1":             "id",
+		"DELETE FROM a WHERE id = 5 OR id = 6":           "",
+		"DELETE FROM a WHERE id = 5 + 1":                 "",
+		"DELETE FROM a WHERE id = b":                     "",
+		"DELETE FROM a WHERE id > 5":                     "",
+		"DELETE FROM a WHERE NOT id = 5":                 "",
+		"DELETE FROM a WHERE (id = 5)":                   "",
+		"DELETE FROM a WHERE id IN (SELECT 1)":           "",
+		"UPDATE a SET b = 1":                             "",
+		"DELETE FROM a WHERE id = 5 AND created < NOW()": "id",
+	} {
+		if got := strings.Join(split(t, script, mysql())[0].Finds(), " "); got != want {
+			t.Errorf("%s: got %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestWritesAStatementOnOneLine(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"ALTER  TABLE a -- why\n ADD b INT DEFAULT 'x'": "ALTER TABLE a ADD b INT DEFAULT 'x' true",
+		"UPDATE a SET b = 'private'":                    "UPDATE a SET b = '...' true",
+		"/*!80000 ALTER TABLE a FORCE */":               "ALTER TABLE a FORCE false",
+		"ALTER TABLE a COMMENT 'x\ny'":                  "ALTER TABLE a COMMENT 'x\ny' false",
+	} {
+		statement := split(t, script, mysql())[0]
+		_, same := statement.Runnable()
+
+		if got := statement.OneLine() + " " + strconv.FormatBool(same); got != want {
+			t.Errorf("%q: got %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestMatchesTheNameOfAFile(t *testing.T) {
+	t.Parallel()
+
+	for file, want := range map[string]bool{
+		"my@002dshop/a_1": true, "my@002dshop/a_1#P#p0": true, "my@002dshop/a_12": false, "my@002dshop/xa_1": false, "my-shop/a_1": false,
+	} {
+		if got := (sqltext.Name{Schema: "my-shop", Table: "a_1"}).FileName().MatchString(file); got != want {
+			t.Errorf("%s: %t", file, got)
+		}
+	}
+
+	if !(sqltext.Name{Schema: "shop", Table: "é"}).FileName().MatchString("shop/@00e9") {
+		t.Error("a letter outside of ASCII is not matched")
+	}
+}
+
 func FuzzReadsAnyText(f *testing.F) {
 	f.Add("ALTER TABLE a ADD b INT, ALGORITHM=COPY; DELIMITER //\nDROP INDEX a ON b //")
 	f.Add("/*!50000 RENAME TABLE a TO b */; DROP INDEX")
 	f.Add("ALTER TABLE a ALGORITHM=COPY, LOCK=NONE PARTITION BY HASH(a)")
 
 	f.Fuzz(func(t *testing.T, script string) {
-		statements, _ := sqltext.Split(script, mariadb())
+		statements, err := sqltext.Split(script, mariadb())
+		if err != nil {
+			return
+		}
+
 		for _, statement := range statements {
 			statement.Read()
 			statement.Asked()
 
-			guarded, can := statement.Guard(sqltext.Clauses{Algorithm: "COPY", Lock: "NONE"})
-			if can && !strings.Contains(guarded, "ALGORITHM=COPY") {
-				t.Errorf("%q became %q", statement.Text, guarded)
+			changed, can := statement.Guard(sqltext.Clauses{Algorithm: "COPY", Lock: "NONE"})
+			if can && !strings.Contains(changed, "ALGORITHM=COPY") {
+				t.Errorf("%q became %q", statement.Text, changed)
 			}
 		}
 	})

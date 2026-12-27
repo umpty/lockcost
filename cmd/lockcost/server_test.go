@@ -1,6 +1,9 @@
 package main_test
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +13,21 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+)
+
+const (
+	mysqlVersion = "8.4.13"
+	mysqlImage   = "mysql:" + mysqlVersion
+	mysqlBuild   = "MySQL Community Server - GPL"
+	factsOption  = "--facts"
+	schemaOption = "--schema"
+	windows      = "windows"
+	setting      = "--env"
+	useShop      = "USE shop"
+	checks       = "check"
+	serverOption = "--server"
 )
 
 const shop = `CREATE TABLE customers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -79,65 +97,66 @@ func TestJudgesAMigration(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
 
-	const waits, online, moment = "writes wait", "online", "moment"
+	const waits, online, moment, free = "writes wait", "online", "moment", "free"
 
-	for _, test := range []struct {
-		image, version, build string
-		// posts is how a table that once had a full text index takes a new column.
+	// MariaDB takes a new column at once on a table that once had a full text index, and MySQL does not.
+	for name, test := range map[string]struct {
+		facts string
 		posts string
 	}{
-		{"mysql:8.4.13", "8.4.13", "MySQL Community Server - GPL", online},
-		{"mariadb:11.8.10", "11.8.10-MariaDB-log", "mariadb.org binary distribution", ""},
+		mysqlImage:        {facts(mysqlVersion, mysqlBuild, 6), online},
+		"mariadb:11.8.10": {facts("11.8.10-MariaDB-log", "mariadb.org binary distribution", 5), moment},
 	} {
-		t.Run(test.image, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			directory := t.TempDir()
 
-			internal := 5
-			if test.posts == online {
-				internal++
-			}
-
-			out, problems, code := program(t, nil, "check", "--json", "--facts", save(t, directory, "facts.json", facts(test.version, test.build, internal)),
-				"--schema", save(t, directory, "schema.sql", shop), save(t, directory, "migration.sql", change))
+			out, problems, code := program(t, nil, checks, "--json", factsOption, save(t, directory, "facts.json", test.facts),
+				schemaOption, save(t, directory, "schema.sql", shop), save(t, directory, "migration.sql", change))
 			if code != 1 {
 				t.Fatalf("exit %d: %s\n%s", code, problems, out)
 			}
 
-			var document struct {
-				Server     struct{ Name string }
-				Statements []answered
-			}
+			var document answers
 
 			check(t, json.Unmarshal([]byte(out), &document))
 
-			if document.Server.Name != test.image || !strings.Contains(problems, "starting "+test.image) {
+			if document.Server.Name != name || !strings.Contains(problems, "starting "+name) {
 				t.Errorf("server %q: %s", document.Server.Name, problems)
 			}
 
-			want := []string{"free", moment, waits, online, test.posts, online, "free", "free", waits, moment, "fails", "not judged", moment, moment}
-			if len(document.Statements) != len(want) {
-				t.Fatalf("%d answers for %d statements", len(document.Statements), len(want))
+			verdicts := make([]string, 0, len(document.Statements))
+			for i := range document.Statements {
+				verdicts = append(verdicts, document.Statements[i].Verdict)
 			}
 
-			for i, answer := range document.Statements {
-				if want[i] != "" && answer.Verdict != want[i] {
-					t.Errorf("%s: %s (%s), want %s", answer.SQL, answer.Verdict, answer.Reason, want[i])
-				}
+			want := []string{free, moment, waits, online, test.posts, online, free, free, waits, moment, "fails", "not judged", moment, moment}
+			if !slices.Equal(verdicts, want) {
+				t.Fatalf("got  %q\nwant %q\n%s", verdicts, want, out)
 			}
 
-			large := document.Statements[2]
-			if !slices.Equal(large.Stopped, []string{"orders"}) || !large.Finding || large.Seconds == nil || large.Seconds.High < 10 || large.Guard != "" {
-				t.Errorf("a large copy = %+v", large)
-			}
+			largeCopy(t, &document.Statements[2])
 
-			if added := document.Statements[1]; !strings.Contains(added.Guard, "ALGORITHM=INSTANT") || len(added.Waits) == 0 {
+			if added := &document.Statements[1]; !strings.Contains(added.Guard, "ALGORITHM=INSTANT") || len(added.Waits) == 0 {
 				t.Errorf("an instant change = %+v", added)
 			}
 
 			nothingLeft(t)
 		})
+	}
+}
+
+// largeCopy checks an answer about a change that copies the large table.
+func largeCopy(t *testing.T, answer *answered) {
+	t.Helper()
+
+	if !slices.Equal(answer.Stopped, []string{"orders"}) || !answer.Finding || answer.Guard != "" {
+		t.Errorf("a large copy = %+v", answer)
+	}
+
+	if answer.Seconds == nil || answer.Seconds.High < 10 || answer.Seconds.Low > answer.Seconds.High {
+		t.Errorf("the time of a large copy = %+v", answer.Seconds)
 	}
 }
 
@@ -148,7 +167,7 @@ func nothingLeft(t *testing.T) {
 	turn.Lock()
 	defer turn.Unlock()
 
-	if left := docker(t, nil, "ps", "--all", "--quiet", "--filter", "label=org.umpty.lockcost"); left != "" {
+	if left := docker(t, "ps", "--all", "--quiet", "--filter", "label=org.umpty.lockcost"); left != "" {
 		t.Errorf("containers are left: %s", left)
 	}
 }
@@ -159,10 +178,10 @@ func TestTellsWhyAServerDoesNotStart(t *testing.T) {
 
 	directory := t.TempDir()
 	migration := save(t, directory, "migration.sql", "DROP TABLE t;\n")
-	strange := strings.Replace(facts("8.4.13", "MySQL Community Server - GPL", 5), `"sql_mode", "value": "STRICT_TRANS_TABLES"`, `"innodb_page_size", "value": "1000"`, 1)
+	strange := strings.Replace(facts(mysqlVersion, mysqlBuild, 5), `"sql_mode", "value": "STRICT_TRANS_TABLES"`, `"innodb_page_size", "value": "1000"`, 1)
 	started := time.Now()
 
-	_, problems, code := program(t, nil, "check", "--facts", save(t, directory, "facts.json", strange), migration)
+	_, problems, code := program(t, nil, checks, factsOption, save(t, directory, "facts.json", strange), migration)
 	if code != 3 || !strings.Contains(problems, "the scratch server did not start") || !strings.Contains(strings.ToLower(problems), "page") {
 		t.Errorf("exit %d: %s", code, problems)
 	}
@@ -178,12 +197,12 @@ func TestUsesAServerThatRunsAndLeavesItAsItWas(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
 
-	made := produce(t, "mysql:8.4.13", "--loose-performance-schema=ON")
+	made := produce(t, mysqlImage, "--loose-performance-schema=ON")
 	directory := t.TempDir()
 	schema, migration := save(t, directory, "schema.sql", shop), save(t, directory, "migration.sql", "ALTER TABLE orders ADD COLUMN extra INT;\n")
-	arguments := []string{"check", "--color", "always", "--server", "mysql://root@" + made.address, "--schema", schema, migration}
+	arguments := []string{checks, "--color", "always", serverOption, "mysql://root@" + made.address, schemaOption, schema, migration}
 	databases := func() string {
-		return docker(t, nil, "exec", "--env", "MYSQL_PWD=lab", made.name, made.client, "-uroot", "--batch", "-e", "SHOW DATABASES")
+		return docker(t, "exec", setting, "MYSQL_PWD=lab", made.name, made.client, "-uroot", "--batch", "-e", "SHOW DATABASES")
 	}
 	before := databases()
 
@@ -206,5 +225,130 @@ func TestUsesAServerThatRunsAndLeavesItAsItWas(t *testing.T) {
 	_, problems, code = program(t, []string{"LOCKCOST_PASSWORD=lab"}, arguments...)
 	if code != 3 || !strings.Contains(problems, "holds other databases, and a scratch server has to be empty: shop") {
 		t.Errorf("a server in use: exit %d: %s", code, problems)
+	}
+}
+
+type waiting struct {
+	Table      string `json:"table"`
+	WritesOnly bool   `json:"writes_only"`
+}
+
+type seconds struct {
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
+}
+
+type answered struct {
+	Verdict string    `json:"verdict"`
+	SQL     string    `json:"sql"`
+	Stopped []string  `json:"stopped"`
+	Finding bool      `json:"finding"`
+	Reason  string    `json:"reason"`
+	Lock    string    `json:"lock"`
+	Algo    string    `json:"algorithm"`
+	Guard   string    `json:"guard"`
+	Waits   []waiting `json:"waits"`
+	Seconds *seconds  `json:"seconds"`
+}
+
+type named struct {
+	Name string `json:"name"`
+}
+
+type answers struct {
+	Server     named      `json:"server"`
+	Statements []answered `json:"statements"`
+}
+
+type production struct {
+	name    string
+	address string
+	client  string
+	dump    string
+	db      *sql.DB
+}
+
+func docker(t *testing.T, arguments ...string) string {
+	t.Helper()
+
+	command := exec.CommandContext(t.Context(), "docker", arguments...)
+
+	var problem bytes.Buffer
+
+	command.Stderr = &problem
+
+	out, err := command.Output()
+	if err != nil {
+		t.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, problem.String())
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// produce starts a server that stands for production.
+func produce(t *testing.T, image string, flags ...string) *production {
+	t.Helper()
+
+	arguments := []string{
+		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		setting, "MYSQL_ROOT_PASSWORD=lab", setting, "MARIADB_ROOT_PASSWORD=lab", setting, "MYSQL_ROOT_HOST=%",
+		"--entrypoint", "sh", image, "-c", `exec timeout 3600 "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
+	}
+	name := docker(t, slices.Concat(arguments, []string{"--innodb-buffer-pool-size=128M"}, flags)...)
+
+	t.Cleanup(func() {
+		remove := exec.CommandContext(context.WithoutCancel(t.Context()), "docker", "rm", "--force", "--volumes", name)
+		check(t, remove.Run())
+	})
+
+	address, _, _ := strings.Cut(docker(t, "port", name, "3306/tcp"), "\n")
+
+	db, err := sql.Open("mysql", "root:lab@tcp("+address+")/?interpolateParams=true")
+	check(t, err)
+	t.Cleanup(func() { check(t, db.Close()) })
+	// A session that comes back from the pool keeps its settings, such as a limit on waiting.
+	db.SetMaxIdleConns(0)
+
+	for started := time.Now(); ; time.Sleep(time.Second) {
+		err := db.PingContext(t.Context())
+		if err == nil {
+			break
+		}
+
+		running := docker(t, "inspect", "--format", "{{.State.Running}}", name)
+		if running != "true" || time.Since(started) > 5*time.Minute {
+			logs, _ := exec.CommandContext(t.Context(), "docker", "logs", "--tail", "10", name).CombinedOutput() //nolint:errcheck // the test fails anyway
+			t.Fatalf("production does not start (running: %s): %v\n%s", running, err, logs)
+		}
+	}
+
+	made := &production{name: name, address: address, client: "mysql", dump: "mysqldump", db: db}
+	if strings.HasPrefix(image, "mariadb") {
+		made.client, made.dump = "mariadb", "mariadb-dump"
+	}
+
+	return made
+}
+
+func (p *production) do(t *testing.T, statements ...string) {
+	t.Helper()
+
+	session, err := p.db.Conn(t.Context())
+	check(t, err)
+
+	defer func() { check(t, session.Close()) }()
+
+	for _, statement := range append([]string{"CREATE DATABASE IF NOT EXISTS shop", useShop}, statements...) {
+		if _, err := session.ExecContext(t.Context(), statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatal(err)
 	}
 }

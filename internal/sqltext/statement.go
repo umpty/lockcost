@@ -15,7 +15,7 @@ type Statement struct {
 
 // Split cuts a script into statements the way the client of the server does, DELIMITER included.
 func Split(script string, dialect Dialect) ([]Statement, error) {
-	lexer := lexer{source: script, delimiter: ";", dialect: dialect, opened: -1}
+	lexer := scanner{source: script, delimiter: ";", dialect: dialect, opened: -1}
 
 	var statements []Statement
 
@@ -48,7 +48,7 @@ func Split(script string, dialect Dialect) ([]Statement, error) {
 func One(source string, at int, dialect Dialect) (Statement, error) {
 	source = strings.TrimSpace(source)
 	source = strings.TrimSpace(strings.TrimSuffix(source, ";"))
-	lexer := lexer{source: source, delimiter: "\x00", dialect: dialect, opened: -1}
+	lexer := scanner{source: source, delimiter: "\x00", dialect: dialect, opened: -1}
 
 	tokens, err := lexer.statement()
 	if err != nil {
@@ -62,7 +62,7 @@ func whole(source string, at int, tokens []token, dialect Dialect) Statement {
 	return Statement{Text: source, Line: at, tokens: tokens, dialect: dialect}
 }
 
-func (l *lexer) statement() ([]token, error) {
+func (l *scanner) statement() ([]token, error) {
 	var tokens []token
 
 	for {
@@ -86,7 +86,7 @@ func (l *lexer) statement() ([]token, error) {
 }
 
 // delimit takes the rest of the line as the new delimiter.
-func (l *lexer) delimit() {
+func (l *scanner) delimit() {
 	rest, _, _ := strings.Cut(l.source[l.at:], "\n")
 	l.at += len(rest)
 

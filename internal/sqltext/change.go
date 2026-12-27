@@ -52,7 +52,7 @@ type Change struct {
 
 // Read tells what the statement changes.
 func (s Statement) Read() Change {
-	reader := reader{tokens: s.tokens}
+	reader := cursor{tokens: s.tokens}
 	change := reader.change()
 
 	if change.Kind != Unknown && change.needsTarget() && len(change.Targets) == 0 {
@@ -66,32 +66,46 @@ func (c Change) needsTarget() bool {
 	return !slices.Contains([]Kind{Session, Transaction, Read, Write}, c.Kind)
 }
 
+type cursor struct {
+	tokens []token
+	at     int
+}
+
 // Finds returns the columns that a write compares with one value each, when it finds its rows by all of them at once.
 func (s Statement) Finds() []string {
-	reader := reader{tokens: s.tokens}
-	for ; reader.at < len(s.tokens) && !reader.take("WHERE"); reader.at++ {
+	where := slices.IndexFunc(s.tokens, func(t token) bool { return t.is("WHERE") })
+	if where < 0 {
+		return nil
 	}
 
 	var columns []string
 
-	for ; reader.at < len(s.tokens); reader.at++ {
-		switch {
-		case reader.peek(0).is("OR", "XOR", "|", "NOT", "!", "SELECT", "CASE", "IF"):
+	for reader := (cursor{tokens: s.tokens, at: where + 1}); reader.at < len(s.tokens); reader.at++ {
+		if reader.peek(0).is("OR", "XOR", "|", "NOT", "!", "SELECT", "CASE", "IF") {
 			return nil
-		case reader.depth() > 0 || !s.tokens[reader.at-1].is("WHERE", "AND", "."):
-			continue
 		}
 
-		column, value, behind := reader.peek(0), reader.peek(2), reader.peek(3)
-		single := value.kind == text || value.kind == word && value.value[0] >= '0' && value.value[0] <= '9'
-		ends := reader.at+3 >= len(s.tokens) || behind.is("AND", "LIMIT", "ORDER")
-
-		if (column.kind == word || column.kind == name) && reader.peek(1).is("=") && single && ends {
-			columns = append(columns, column.value)
+		if reader.depth() == 0 && s.tokens[reader.at-1].is("WHERE", "AND", ".") && reader.compares() {
+			columns = append(columns, reader.peek(0).value)
 		}
 	}
 
 	return columns
+}
+
+// compares reports whether a column has to be equal to one value here.
+func (r *cursor) compares() bool {
+	const value, behind = 2, 3
+
+	if column := r.peek(0); column.kind != word && column.kind != name {
+		return false
+	}
+
+	if !r.peek(1).is("=") || !r.peek(value).constant() {
+		return false
+	}
+
+	return r.at+behind >= len(r.tokens) || r.peek(behind).is("AND", "LIMIT", "ORDER")
 }
 
 // Mentions reports whether a name occurs in the statement.
@@ -101,12 +115,7 @@ func (s Statement) Mentions(table string) bool {
 	})
 }
 
-type reader struct {
-	tokens []token
-	at     int
-}
-
-func (r *reader) peek(ahead int) token {
+func (r *cursor) peek(ahead int) token {
 	if r.at+ahead < len(r.tokens) {
 		return r.tokens[r.at+ahead]
 	}
@@ -114,7 +123,7 @@ func (r *reader) peek(ahead int) token {
 	return token{kind: text}
 }
 
-func (r *reader) take(words ...string) bool {
+func (r *cursor) take(words ...string) bool {
 	if r.peek(0).is(words...) {
 		r.at++
 
@@ -125,12 +134,12 @@ func (r *reader) take(words ...string) bool {
 }
 
 // takeAll moves over every one of the words, in any order.
-func (r *reader) takeAll(words ...string) {
+func (r *cursor) takeAll(words ...string) {
 	for r.take(words...) {
 	}
 }
 
-func (r *reader) change() Change {
+func (r *cursor) change() Change {
 	switch {
 	case r.take("ALTER"):
 		return r.alter()
@@ -154,7 +163,7 @@ func (r *reader) change() Change {
 	}
 }
 
-func (r *reader) other() Change {
+func (r *cursor) other() Change {
 	switch {
 	case r.take("INSERT", "REPLACE"):
 		return r.insert()
@@ -180,7 +189,7 @@ func (r *reader) other() Change {
 }
 
 // reads refuses a query that locks rows or writes a file.
-func (r *reader) reads() Change {
+func (r *cursor) reads() Change {
 	if r.has("INTO", "FOR", "LOCK", "ANALYZE", "SLEEP", "GET_LOCK") {
 		return Change{Kind: Unknown}
 	}
@@ -189,7 +198,7 @@ func (r *reader) reads() Change {
 }
 
 // set takes settings of the session only.
-func (r *reader) set() Change {
+func (r *cursor) set() Change {
 	outside := r.has("GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "ROLE", "RESOURCE", "SELECT", "STATEMENT",
 		"@@GLOBAL", "@@PERSIST", "@@PERSIST_ONLY", "SQL_LOG_BIN", "OLD_ALTER_TABLE", "ALTER_ALGORITHM")
 	if outside {
@@ -199,7 +208,7 @@ func (r *reader) set() Change {
 	return Change{Kind: Session}
 }
 
-func (r *reader) insert() Change {
+func (r *cursor) insert() Change {
 	r.takeAll("LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO")
 
 	targets := r.names(1)
@@ -210,7 +219,7 @@ func (r *reader) insert() Change {
 	return Change{Kind: Insert, Targets: targets}
 }
 
-func (r *reader) alter() Change {
+func (r *cursor) alter() Change {
 	r.takeAll("ONLINE", "OFFLINE", "IGNORE")
 
 	if !r.take("TABLE") {
@@ -237,7 +246,7 @@ func (r *reader) alter() Change {
 	return change
 }
 
-func (r *reader) create() Change {
+func (r *cursor) create() Change {
 	replaced := r.take("OR") && r.take("REPLACE")
 	r.takeAll("ONLINE", "OFFLINE", "UNIQUE", "FULLTEXT", "SPATIAL")
 
@@ -245,7 +254,7 @@ func (r *reader) create() Change {
 	case r.take("INDEX"):
 		r.ifExists()
 
-		return Change{Kind: CreateIndex, Targets: r.after("ON")}
+		return Change{Kind: CreateIndex, Targets: r.on()}
 	case r.take("TABLE"):
 		r.ifExists()
 
@@ -260,11 +269,11 @@ func (r *reader) create() Change {
 	}
 }
 
-func (r *reader) createOther() Change {
+func (r *cursor) createOther() Change {
 	for ; r.at < len(r.tokens); r.at++ {
 		switch {
 		case r.take("TRIGGER"):
-			return Change{Kind: CreateTrigger, Targets: r.after("ON")}
+			return Change{Kind: CreateTrigger, Targets: r.on()}
 		case r.take("VIEW"):
 			r.ifExists()
 
@@ -277,10 +286,10 @@ func (r *reader) createOther() Change {
 	return Change{Kind: Unknown}
 }
 
-func (r *reader) drop() Change {
+func (r *cursor) drop() Change {
 	switch {
 	case r.take("INDEX"):
-		return Change{Kind: DropIndex, Targets: r.after("ON")}
+		return Change{Kind: DropIndex, Targets: r.on()}
 	case r.take("TABLE", "TABLES"):
 		r.ifExists()
 
@@ -298,7 +307,7 @@ func (r *reader) drop() Change {
 	}
 }
 
-func (r *reader) rename() Change {
+func (r *cursor) rename() Change {
 	if !r.take("TABLE", "TABLES") {
 		return Change{Kind: Unknown}
 	}
@@ -334,14 +343,14 @@ func (r *reader) rename() Change {
 }
 
 // ifExists moves over IF EXISTS and IF NOT EXISTS.
-func (r *reader) ifExists() {
+func (r *cursor) ifExists() {
 	if r.peek(0).is("IF") && r.peek(1).is("EXISTS", "NOT") {
 		r.takeAll("IF", "NOT", "EXISTS")
 	}
 }
 
 // wait moves over WAIT n and NOWAIT of MariaDB.
-func (r *reader) wait() {
+func (r *cursor) wait() {
 	if r.take("WAIT") {
 		r.at++
 	} else {
@@ -350,7 +359,7 @@ func (r *reader) wait() {
 }
 
 // names reads up to limit names with commas between them.
-func (r *reader) names(limit int) []Name {
+func (r *cursor) names(limit int) []Name {
 	var names []Name
 
 	for len(names) < limit {
@@ -369,7 +378,7 @@ func (r *reader) names(limit int) []Name {
 	return names
 }
 
-func (r *reader) name() (Name, bool) {
+func (r *cursor) name() (Name, bool) {
 	first := r.peek(0)
 	if first.kind != word && first.kind != name {
 		return Name{}, false
@@ -386,10 +395,10 @@ func (r *reader) name() (Name, bool) {
 	return Name{Table: first.value}, true
 }
 
-// after returns the first name behind the keyword.
-func (r *reader) after(keyword string) []Name {
+// on returns the table that an index is on.
+func (r *cursor) on() []Name {
 	for ; r.at < len(r.tokens); r.at++ {
-		if r.depth() == 0 && r.take(keyword) {
+		if r.depth() == 0 && r.take("ON") {
 			return r.names(1)
 		}
 	}
@@ -398,16 +407,16 @@ func (r *reader) after(keyword string) []Name {
 }
 
 // selects reports whether the rows of a new table come from a query.
-func (r *reader) selects() bool {
+func (r *cursor) selects() bool {
 	return slices.ContainsFunc(r.tokens[r.at:], func(t token) bool { return t.is("SELECT") })
 }
 
-func (r *reader) has(words ...string) bool {
+func (r *cursor) has(words ...string) bool {
 	return slices.ContainsFunc(r.tokens[r.at:], func(t token) bool { return t.is(words...) })
 }
 
 // depth is the number of brackets that are open at the current token.
-func (r *reader) depth() int {
+func (r *cursor) depth() int {
 	depth := 0
 
 	for _, t := range r.tokens[:r.at] {
@@ -423,13 +432,13 @@ func (r *reader) depth() int {
 }
 
 // starts reports whether the current token is the first of a clause of ALTER TABLE.
-func (r *reader) starts() bool {
+func (r *cursor) starts() bool {
 	return r.at > 0 && (r.tokens[r.at-1].is(",") || r.at == r.first())
 }
 
 // first is where the clauses of ALTER TABLE begin.
-func (r *reader) first() int {
-	behind := reader{tokens: r.tokens}
+func (r *cursor) first() int {
+	behind := cursor{tokens: r.tokens}
 	behind.takeAll("ALTER", "ONLINE", "OFFLINE", "IGNORE", "TABLE")
 	behind.ifExists()
 	behind.name()
@@ -440,7 +449,7 @@ func (r *reader) first() int {
 
 // CreatesDatabase returns the name when the statement creates a database.
 func (s Statement) CreatesDatabase() (string, bool) {
-	reader := reader{tokens: s.tokens}
+	reader := cursor{tokens: s.tokens}
 	if !reader.take("CREATE") || !reader.take("DATABASE", "SCHEMA") {
 		return "", false
 	}

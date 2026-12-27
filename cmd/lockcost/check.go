@@ -65,7 +65,7 @@ The scratch server is a container that lockcost starts and removes, or an empty 
 				migration = arguments[0]
 			}
 
-			return check(command.Context(), chosen, migration)
+			return check(command.Context(), &chosen, migration)
 		},
 	}
 
@@ -100,7 +100,7 @@ It needs a user with SELECT and PROCESS.`,
 	}
 }
 
-func (s settings) valid(migration string) error {
+func (s *settings) valid(migration string) error {
 	inputs := 0
 
 	for _, input := range []string{migration, s.schema, s.facts} {
@@ -123,8 +123,9 @@ func (s settings) valid(migration string) error {
 	return nil
 }
 
-func check(ctx context.Context, chosen settings, migration string) (err error) {
-	if err := chosen.valid(migration); err != nil {
+func check(ctx context.Context, chosen *settings, migration string) (err error) {
+	err = chosen.valid(migration)
+	if err != nil {
 		return err
 	}
 
@@ -133,16 +134,9 @@ func check(ctx context.Context, chosen settings, migration string) (err error) {
 		return err
 	}
 
-	text, err := read(migration)
+	given, err := chosen.read(migration)
 	if err != nil {
 		return err
-	}
-
-	schema := ""
-	if chosen.schema != "" {
-		if schema, err = read(chosen.schema); err != nil {
-			return err
-		}
 	}
 
 	options, err := chosen.options(known)
@@ -161,7 +155,7 @@ func check(ctx context.Context, chosen settings, migration string) (err error) {
 
 	defer func() { err = errors.Join(err, server.Close(ctx)) }()
 
-	found, err := chosen.judge(ctx, server, known, text, schema)
+	found, err := chosen.judge(ctx, server, known, given)
 	if err != nil {
 		return err
 	}
@@ -169,7 +163,23 @@ func check(ctx context.Context, chosen settings, migration string) (err error) {
 	return chosen.write(found)
 }
 
-func (s settings) production() (*facts.Facts, error) {
+// input is what the files hold.
+type input struct {
+	migration string
+	schema    string
+}
+
+func (s *settings) read(migration string) (given input, err error) {
+	if given.migration, err = read(migration); err != nil || s.schema == "" {
+		return given, err
+	}
+
+	given.schema, err = read(s.schema)
+
+	return given, err
+}
+
+func (s *settings) production() (*facts.Facts, error) {
 	if s.facts == "" {
 		return nil, nil //nolint:nilnil // no facts is a case of its own
 	}
@@ -191,7 +201,7 @@ func (s settings) production() (*facts.Facts, error) {
 	return known, nil
 }
 
-func (s settings) options(known *facts.Facts) (lab.Options, error) {
+func (s *settings) options(known *facts.Facts) (lab.Options, error) {
 	options := lab.Options{Server: s.server, Password: os.Getenv(passwordVariable), Progress: s.progress}
 
 	if known == nil {
@@ -212,21 +222,21 @@ func (s settings) options(known *facts.Facts) (lab.Options, error) {
 	return options, nil
 }
 
-func (s settings) progress(text string) {
+func (s *settings) progress(text string) {
 	if !s.quiet {
 		fmt.Fprintln(os.Stderr, "lockcost: "+report.Visible(text))
 	}
 }
 
-func (s settings) judge(ctx context.Context, server *lab.Server, known *facts.Facts, text, schema string) (report.Report, error) {
-	found := report.Report{Server: server.Name, Version: server.Version, Limit: s.limit}
+func (s *settings) judge(ctx context.Context, server *lab.Server, known *facts.Facts, given input) (*report.Report, error) {
+	found := &report.Report{Server: server.Name, Version: server.Version, Limit: s.limit}
 	name := defaultSchema
 
 	var hidden map[sqltext.Name]lab.Hidden
 
 	if known != nil {
 		if !same(known.Version, server.Version) && !s.another {
-			return found, fmt.Errorf("%w: production has %s, the scratch server %s. Leave --server out, or add --other-version",
+			return nil, fmt.Errorf("%w: production has %s, the scratch server %s. Leave --server out, or add --other-version",
 				errVersions, known.Version, server.Version)
 		}
 
@@ -234,40 +244,47 @@ func (s settings) judge(ctx context.Context, server *lab.Server, known *facts.Fa
 		name, hidden = known.Schema, known.Hidden()
 	}
 
-	statements, unread, err := source.Read(text, server.Dialect)
+	statements, unread, err := source.Read(given.migration, server.Dialect)
 	if err != nil {
-		return found, err //nolint:wrapcheck // it says which line
+		return nil, err //nolint:wrapcheck // it says which line
 	}
 
 	if len(statements) == 0 && len(unread) == 0 {
-		return found, errNoMigrate
+		return nil, errNoMigrate
 	}
 
 	found.Unread = unread
 
 	laboratory, err := lab.Prepare(ctx, server, name, hidden)
 	if err != nil {
-		return found, err //nolint:wrapcheck // the lab says what it did
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err := laboratory.Load(ctx, schema); err != nil {
-		return found, err //nolint:wrapcheck // the lab says what it did
+	err = laboratory.Load(ctx, given.schema)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	judge := judge.New(laboratory, known)
+	found.Answers, err = s.answers(ctx, judge.New(laboratory, known), statements)
+
+	return found, err
+}
+
+func (s *settings) answers(ctx context.Context, by *judge.Judge, statements []sqltext.Statement) ([]judge.Answer, error) {
+	answers := make([]judge.Answer, 0, len(statements))
 
 	for i, statement := range statements {
 		s.progress(fmt.Sprintf("%d of %d  %s", i+1, len(statements), lab.Short(statement.OneLine())))
 
-		answer, err := judge.Statement(ctx, statement)
+		answer, err := by.Statement(ctx, statement)
 		if err != nil {
-			return found, err //nolint:wrapcheck // it says which line
+			return nil, err //nolint:wrapcheck // it says which line
 		}
 
-		found.Answers = append(found.Answers, answer)
+		answers = append(answers, answer)
 	}
 
-	return found, nil
+	return answers, nil
 }
 
 // same compares the numbers of two versions and who made them.
@@ -275,7 +292,7 @@ func same(production, scratch string) bool {
 	return lab.DialectOf(production) == lab.DialectOf(scratch)
 }
 
-func (s settings) write(found report.Report) error {
+func (s *settings) write(found *report.Report) error {
 	var err error
 	if s.json {
 		err = found.JSON(os.Stdout)
@@ -297,7 +314,7 @@ func (s settings) write(found report.Report) error {
 	}
 }
 
-func (s settings) colored() bool {
+func (s *settings) colored() bool {
 	if s.color != "auto" {
 		return s.color == "always"
 	}
