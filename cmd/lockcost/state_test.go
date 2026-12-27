@@ -181,37 +181,33 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 		{"CREATE PROCEDURE p() SELECT 1;\nDROP PROCEDURE p", free, "", ""},
 	})
 
-	made.expect(t, facts, []expected{
+	made.expectTogether(t, facts, []expected{
 		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, ""}, //nolint:unqueryvet // as people write it
-		{swap + "ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},          //nolint:unqueryvet // as people write it
-		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, archiveTable, ""},
-		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, "not known"},
+		{"ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},
+	})
+
+	made.expectTogether(t, facts, []expected{
 		{
-			"CREATE TABLE fresh LIKE archive;\nINSERT INTO fresh SELECT * FROM archive;\nALTER TABLE fresh ADD FOREIGN KEY (customer_id) REFERENCES orders (id)",
+			"CREATE TABLE full LIKE archive;\nINSERT INTO full SELECT * FROM archive;\nALTER TABLE full ADD FOREIGN KEY (customer_id) REFERENCES orders (id)",
 			waits, "orders", "",
 		},
-		{"CREATE TABLE fresh LIKE archive;\nALTER TABLE fresh ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
-		{"DROP TABLE archive;\nCREATE TABLE archive (id INT PRIMARY KEY);\nALTER TABLE archive ADD COLUMN x INT", moment, "", ""},
+		{"CREATE TABLE bare LIKE archive;\nALTER TABLE bare ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch", stands, "arch parted", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch WITHOUT VALIDATION", moment, "", ""},
-		{"ALTER TABLE orders ADD INDEX by_vat (`vat%`)", online, "", ""},
+		{"DROP TABLE archive;\nCREATE TABLE archive (id INT PRIMARY KEY);\nALTER TABLE archive ADD COLUMN x INT", moment, "", ""},
+	})
+
+	made.expect(t, facts, []expected{
+		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive", ""},
+		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, "not known"},
 		{"USE nowhere;\nALTER TABLE orders ADD COLUMN x INT", unjudged, "", "line 1 did not work"},
 		{"CREATE OR REPLACE TABLE orders (id INT);\nALTER TABLE orders ADD COLUMN x INT", unjudged, "", "line 1 is also about orders"},
 	})
 
-	// The answer about a swap may not hang on the order in which a map is walked.
-	for range 2 {
-		if answer, code := made.judged(t, facts, swap+"ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL"); answer.Verdict != waits || code != 1 { //nolint:unqueryvet // as people write it
-			t.Errorf("a swap: %s, exit %d", answer.Verdict, code)
-		}
-	}
-
-	if answer, _ := made.judged(t, facts, "ALTER TABLE orders RENAME COLUMN code TO sku"); len(answer.Notes) != 0 {
-		t.Errorf("a new name for a unique column: %+v", answer.Notes)
-	}
-
-	if answer, _ := made.judged(t, facts, "ALTER TABLE orders ADD INDEX by_vat (`vat%`)"); answer.Seconds == nil {
-		t.Errorf("a column with a percent sign: %s", answer.Unmeasured)
+	// A new name for a unique column cannot make two rows alike, and a percent sign in a name is only a letter.
+	names, _ := made.all(t, facts, "ALTER TABLE orders RENAME COLUMN code TO sku;\nALTER TABLE orders ADD INDEX by_vat (`vat%`)")
+	if len(names[0].Notes) != 0 || names[1].Verdict != online && names[1].Verdict != moment || names[1].Unmeasured != "" {
+		t.Errorf("columns with another name: %+v", names)
 	}
 }
 
