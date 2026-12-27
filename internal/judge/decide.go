@@ -202,7 +202,8 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 		disk = max(disk, float64(size.real.Data+written*size.real.Bytes())/DiskBytes)
 		answer.Disk = size.real.Bytes()
 	} else {
-		disk = max(disk, float64(size.real.Data)/DiskBytes)
+		// The table is read, after the pages of it that changed in memory were written to the disk.
+		disk = max(disk, float64(size.real.Data+min(size.real.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes)
 		answer.Disk = int64(float64(max(seen.grown, 0)) * large)
 	}
 

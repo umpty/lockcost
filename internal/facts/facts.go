@@ -57,8 +57,15 @@ type Facts struct {
 	Replicas int
 }
 
+// whole is a number that MariaDB before 10.11 puts between quotes when it was counted.
+type whole int64
+
+func (w *whole) UnmarshalJSON(text []byte) error {
+	return json.Unmarshal(bytes.Trim(text, `"`), (*int64)(w)) //nolint:wrapcheck // the caller says which line
+}
+
 type answer struct {
-	Lockcost     int     `json:"lockcost"`
+	Lockcost     whole   `json:"lockcost"`
 	Version      string  `json:"version"`
 	Build        string  `json:"build"`
 	Schema       *string `json:"schema"`
@@ -68,17 +75,17 @@ type answer struct {
 	Type         string  `json:"type"`
 	Engine       string  `json:"engine"`
 	Format       string  `json:"format"`
-	Rows         int64   `json:"rows"`
-	Data         int64   `json:"data"`
-	Indexes      int64   `json:"indexes"`
+	Rows         whole   `json:"rows"`
+	Data         whole   `json:"data"`
+	Indexes      whole   `json:"indexes"`
 	Stored       string  `json:"stored"`
-	Columns      int     `json:"columns"`
+	Columns      whole   `json:"columns"`
 	Inside       string  `json:"inside"`
-	Versions     int     `json:"versions"`
-	Transactions *int    `json:"transactions"`
-	Oldest       int64   `json:"oldest"`
-	Replicas     int     `json:"replicas"`
-	End          int     `json:"end"`
+	Versions     whole   `json:"versions"`
+	Transactions *whole  `json:"transactions"`
+	Oldest       whole   `json:"oldest"`
+	Replicas     whole   `json:"replicas"`
+	End          whole   `json:"end"`
 }
 
 // Read takes the answers, one JSON object on a line.
@@ -150,18 +157,18 @@ func (f *Facts) take(read *answer) error {
 	case read.Table != "":
 		if read.Type != "VIEW" {
 			f.Tables[read.Table] = Table{
-				Rows: read.Rows, Data: read.Data, Indexes: read.Indexes, Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format},
+				Rows: int64(read.Rows), Data: int64(read.Data), Indexes: int64(read.Indexes), Engine: read.Engine, Hidden: lab.Hidden{RowFormat: read.Format},
 			}
 		}
 	case read.Stored != "":
 		if table, known := f.Tables[read.Stored]; known {
-			table.Hidden.Stored = read.Columns
+			table.Hidden.Stored = int(read.Columns)
 			f.Tables[read.Stored] = table
 		}
 	case read.Transactions != nil:
 		f.Oldest = time.Duration(read.Oldest) * time.Second
 	case read.Replicas > 0:
-		f.Replicas = read.Replicas
+		f.Replicas = int(read.Replicas)
 	}
 
 	return nil
@@ -194,8 +201,8 @@ func (f *Facts) finish(inside []*answer, hasStart, ended bool) error {
 
 		for _, found := range candidates {
 			if pattern.MatchString(found.Inside) {
-				table.Hidden.Versions = max(table.Hidden.Versions, found.Versions)
-				table.Hidden.DocumentID = table.Hidden.DocumentID || found.Columns > table.Hidden.Stored+lab.SystemColumns
+				table.Hidden.Versions = max(table.Hidden.Versions, int(found.Versions))
+				table.Hidden.DocumentID = table.Hidden.DocumentID || int(found.Columns) > table.Hidden.Stored+lab.SystemColumns
 			}
 		}
 

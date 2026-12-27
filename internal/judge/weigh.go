@@ -32,7 +32,8 @@ const (
 
 	// steady is the time that a run may take more on a larger table without counting as growth.
 	steady       = 20 * time.Millisecond
-	steadyFactor = 1.5
+	steadyFactor = 2
+	repeats      = 2
 	brief        = 250 * time.Millisecond
 	tellable     = 100 * time.Millisecond
 	half         = 2
@@ -281,7 +282,28 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 		}
 	}
 
-	return seen, nil
+	return seen, j.confirm(ctx, about, size, seen)
+}
+
+// confirm repeats a short run that took longer on more rows. Growth is there each time, and a hiccup is not.
+func (j *Judge) confirm(ctx context.Context, about *subject, size *sizing, seen *sight) error {
+	for range repeats {
+		last := seen.last()
+		if !seen.grows() || last.Took > brief || last.Rebuilt || last.Copied > 0 {
+			return nil
+		}
+
+		again, err := j.once(ctx, about, size, size.rows[len(size.rows)-1])
+		if err != nil {
+			return err
+		}
+
+		if again.run.Took < last.Took {
+			seen.replace(again)
+		}
+	}
+
+	return nil
 }
 
 // locks reports whether the server says that others have to wait.
@@ -299,6 +321,12 @@ type trial struct {
 	run   lab.Run
 	rows  int64
 	bytes int64
+}
+
+func (s *sight) replace(once *trial) {
+	last := len(s.runs) - 1
+	s.runs, s.rows, s.bytes = s.runs[:last], s.rows[:last], s.bytes[:last]
+	s.add(once)
 }
 
 func (s *sight) add(once *trial) {

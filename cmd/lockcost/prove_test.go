@@ -105,7 +105,7 @@ func TestProveAnswers(t *testing.T) {
 
 	made := produce(t, image)
 	made.do(t, "CREATE TABLE digits (d INT)", "INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
-		fmt.Sprintf(proofTable, "base"), fmt.Sprintf(`INSERT INTO base SELECT n + 1, 1 + n %% %d, n %% 1000, 1 + n %% 3, MD5(n), LEFT(MD5(n + 1), 30), '2020-01-01' + INTERVAL n MINUTE
+		fmt.Sprintf(proofTable, "base"), fmt.Sprintf(`INSERT INTO base SELECT n + 1, 1 + n %% %d, n %% 1000, 1 + n %% 3, LEFT(SHA2(n, 256), 32), LEFT(SHA2(n + 1, 256), 30), '2020-01-01' + INTERVAL n MINUTE
 		FROM (SELECT a.d + 10 * b.d + 100 * c.d + 1000 * d.d + 10000 * e.d + 100000 * f.d AS n FROM digits a, digits b, digits c, digits d, digits e, digits f) numbers
 		WHERE n < %d ORDER BY n`, proofParent, proofRows))
 
@@ -336,7 +336,7 @@ func (p *production) attempt(t *testing.T, statement string) error {
 
 		check(t, rows.Scan(&table, &operation, &kind, &text))
 
-		if kind == "Error" {
+		if strings.EqualFold(kind, "error") {
 			return errors.New(text)
 		}
 	}

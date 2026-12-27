@@ -42,7 +42,7 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 
 {"table": "orders", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 1000, "data": 4096, "indexes": 1024}
 {"table": "totals", "type": "VIEW", "engine": null, "format": null, "rows": null, "data": null, "indexes": null}
-{"stored": "orders", "columns": 3}
+{"stored": "orders", "columns": "3"}
 {"stored": "totals", "columns": 2}
 {"inside": "shop/orders", "columns": 7, "versions": 4}
 {"inside": "shop/orders_old", "columns": 90, "versions": 60}
@@ -141,6 +141,7 @@ func TestRefusesWhatIsNotAnAnswer(t *testing.T) {
 	}{
 		"empty":            {"", facts.ErrFormat},
 		"something else":   {"id\tname\n", facts.ErrFormat},
+		"no number":        {start + `{"stored": "a", "columns": "x"}` + "\n" + end, facts.ErrFormat},
 		"other JSON":       {`{"end": 1}`, facts.ErrFormat},
 		"cut off":          {start + `{"variable": "log_bin", "value": "ON"}`, facts.ErrCut},
 		"no database":      {`{"lockcost": 1, "version": "8.4.13", "schema": null}` + "\n" + end, facts.ErrSchema},
