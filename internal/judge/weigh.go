@@ -264,13 +264,13 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 		}
 
 		// Another program on the same machine can stop everything for a moment. A lock does it each time.
-		if len(stopped(&once.run, lab.Writing)) > 0 && !said.locks() {
+		if len(stopped(&once.run, lab.Writing, said.least())) > 0 && !said.locks() {
 			again, err := j.once(ctx, about, size, rows)
 			if err != nil {
 				return seen, err
 			}
 
-			if len(stopped(&again.run, lab.Writing)) < len(stopped(&once.run, lab.Writing)) || again.run.Took < once.run.Took {
+			if len(stopped(&again.run, lab.Writing, said.least())) < len(stopped(&once.run, lab.Writing, said.least())) || again.run.Took < once.run.Took {
 				once = again
 			}
 		}
@@ -309,6 +309,16 @@ func (j *Judge) confirm(ctx context.Context, about *subject, size *sizing, seen 
 // locks reports whether the server says that others have to wait.
 func (w *word) locks() bool {
 	return w.known && w.clauses.Lock != none && w.clauses.Algorithm != instant
+}
+
+// least is how long others have to stand still before it counts. A change without a lock still needs the table for
+// itself at its end, for as long as a slow disk takes to write a few pages, and that does not grow with the table.
+func (w *word) least() time.Duration {
+	if w.known && w.clauses.Lock == none {
+		return brief
+	}
+
+	return tellable / half
 }
 
 // still reports whether a run confirms that only the definition changed, so that more rows make no difference.
@@ -438,8 +448,8 @@ func growth(seen *sight) float64 {
 	return max(0, min(mostGrowth, exponent-1))
 }
 
-// stopped lists the tables on which others stood still for most of a run.
-func stopped(run *lab.Run, use lab.Use) []string {
+// stopped lists the tables on which others stood still for most of a run, and for at least this long.
+func stopped(run *lab.Run, use lab.Use, least time.Duration) []string {
 	var tables []string
 
 	for _, stall := range run.Stalls {
@@ -448,7 +458,7 @@ func stopped(run *lab.Run, use lab.Use) []string {
 			waited = stall.Reads
 		}
 
-		if run.Took >= tellable && waited*half >= run.Took {
+		if run.Took >= tellable && waited >= least && waited*half >= run.Took {
 			tables = append(tables, stall.Table.Table)
 		}
 	}

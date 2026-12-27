@@ -33,7 +33,7 @@ func (l *Lab) Buffer(ctx context.Context, size int64) error {
 	}
 
 	for started := time.Now(); time.Since(started) < resizeLimit; time.Sleep(retryEvery) {
-		pages, err := l.numbers(ctx, "SELECT CAST(variable_value AS SIGNED) FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_pages_total'")
+		pages, err := l.numbers(ctx, "SELECT CAST(variable_value AS SIGNED) FROM "+l.counters()+" WHERE variable_name = 'Innodb_buffer_pool_pages_total'")
 		if err != nil {
 			return err
 		}

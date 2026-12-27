@@ -174,6 +174,31 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 	return document.Statements
 }
 
+// rest waits until the changed pages of the cases before are on the disk. The times are meant for a server without other work.
+func (p *production) rest(t *testing.T) {
+	t.Helper()
+
+	counters := "performance_schema.global_status"
+	if p.client == "mariadb" {
+		counters = "information_schema.global_status"
+	}
+
+	_, err := p.db.ExecContext(t.Context(), "SET GLOBAL innodb_max_dirty_pages_pct = 0")
+	check(t, err)
+
+	for started := time.Now(); time.Since(started) < time.Minute; time.Sleep(100 * time.Millisecond) {
+		var dirty int
+
+		check(t, p.db.QueryRowContext(t.Context(), "SELECT variable_value FROM "+counters+" WHERE variable_name = 'Innodb_buffer_pool_pages_dirty'").Scan(&dirty))
+
+		if dirty < 100 {
+			return
+		}
+	}
+
+	t.Log("production is still writing")
+}
+
 // answer gives production the printed questions.
 func (p *production) answer(t *testing.T, questions string) string {
 	t.Helper()
@@ -247,6 +272,8 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	if answer.Guard != "" {
 		statement = strings.TrimSuffix(answer.Guard, ";")
 	}
+
+	p.rest(t)
 
 	truth := p.watch(t, statement, tables, free)
 	// Where nothing should stand still, a hiccup of the machine in a very short run is no lock.

@@ -163,12 +163,21 @@ func (l *Lab) disk(ctx context.Context) (operations, bytes int64, err error) {
 	err = l.pool.QueryRowContext(ctx, `SELECT
 		CAST(SUM(IF(variable_name IN ('Innodb_buffer_pool_reads', 'Innodb_buffer_pool_read_ahead', 'Innodb_buffer_pool_pages_flushed'), variable_value, 0)) AS SIGNED),
 		CAST(SUM(IF(variable_name IN ('Innodb_data_read', 'Innodb_data_written'), variable_value, 0)) AS SIGNED)
-		FROM performance_schema.global_status WHERE variable_name LIKE 'Innodb_%'`).Scan(&operations, &bytes)
+		FROM `+l.counters()+` WHERE variable_name LIKE 'Innodb_%'`).Scan(&operations, &bytes)
 	if err != nil {
 		return 0, 0, fmt.Errorf("read what the disk did: %w", err)
 	}
 
 	return operations, bytes, nil
+}
+
+// counters is the table with what the server counts about itself.
+func (s *Server) counters() string {
+	if s.Dialect.MariaDB {
+		return "information_schema.global_status"
+	}
+
+	return "performance_schema.global_status"
 }
 
 type beat struct {
