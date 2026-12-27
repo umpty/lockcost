@@ -143,13 +143,13 @@ func (l *Lab) Load(ctx context.Context, dump string) error {
 }
 
 func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
-	if statement.System() {
-		return ErrSystem
-	}
-
 	change := statement.Read()
 
 	if schema, creates := statement.CreatesDatabase(); creates {
+		if sqltext.System(schema) {
+			return ErrSystem
+		}
+
 		if !slices.Contains(l.created, schema) {
 			l.created = append(l.created, schema)
 		}
@@ -160,6 +160,15 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 	if slices.Contains([]sqltext.Kind{sqltext.Insert, sqltext.Write, sqltext.Transaction, sqltext.Read, sqltext.Optimize}, change.Kind) ||
 		change.Kind == sqltext.Unknown && !statement.Builds() {
 		return nil
+	}
+
+	if statement.System() {
+		// A dump can hold routines for the administration. No change of a table needs them.
+		if statement.Routine() {
+			return nil
+		}
+
+		return ErrSystem
 	}
 
 	return each(ctx, l.admin, statement.Text)

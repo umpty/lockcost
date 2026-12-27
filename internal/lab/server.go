@@ -439,6 +439,10 @@ func (s *Server) stop(ctx context.Context) error {
 	var problems []error
 
 	for _, schema := range s.created {
+		if sqltext.System(schema) {
+			continue
+		}
+
 		if _, err := s.pool.ExecContext(ctx, "DROP DATABASE IF EXISTS "+sqltext.Quote(schema)); err != nil {
 			problems = append(problems, fmt.Errorf("remove the database %s: %w", schema, err))
 		}

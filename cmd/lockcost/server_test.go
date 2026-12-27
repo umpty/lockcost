@@ -268,13 +268,15 @@ func TestNeverTouchesTheServerItself(t *testing.T) {
 
 	accounts := func() string {
 		return docker(t, "exec", setting, "MYSQL_PWD=lab", made.name, made.client, "-uroot", "--batch", "-e",
-			"SELECT user, authentication_string FROM mysql.user; SHOW TABLES IN mysql; SELECT @@GLOBAL.max_connections")
+			"SELECT user, authentication_string FROM mysql.user; SHOW TABLES IN mysql; SHOW TABLES IN sys; SELECT @@GLOBAL.max_connections")
 	}
 	untouched := accounts()
 
 	for _, harm := range []string{
 		"DELETE FROM mysql.user WHERE user = 'victim'", "DROP TABLE mysql.mine", "USE mysql;\nDROP TABLE mine", "TRUNCATE `mysql`.mine",
 		"DROP USER victim", "ALTER USER victim IDENTIFIED BY 'two'", "SET PERSIST max_connections = 7", "SET GLOBAL max_connections = 7",
+		"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`", "CREATE DATABASE IF NOT EXISTS sys",
+		"CREATE EVENT e ON SCHEDULE EVERY 1 SECOND DO DELETE FROM mysql.user WHERE user = 'victim'",
 	} {
 		file := save(t, directory, "harm.sql", harm+";\n")
 

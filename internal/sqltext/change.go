@@ -482,14 +482,29 @@ func (s Statement) Builds() bool {
 			"USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "RESOURCE", "INSTANCE", "SONAME")
 	})
 
-	return object > 0 && s.tokens[object].is("DATABASE", "SCHEMA", "TABLE", "INDEX", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT",
+	return object > 0 && s.tokens[object].is("DATABASE", "SCHEMA", "TABLE", "INDEX", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION",
 		"SEQUENCE", "PACKAGE", "TYPE") && !slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("SONAME") })
 }
 
-// System reports whether the statement names a database that belongs to the server itself, such as that of the accounts.
+// Routine reports whether the statement makes a procedure or a function.
+func (s Statement) Routine() bool {
+	return s.tokens[0].is("CREATE") && slices.ContainsFunc(s.tokens[:min(len(s.tokens), definer)], func(t token) bool {
+		return t.is("PROCEDURE", "FUNCTION")
+	})
+}
+
+// definer is how many tokens CREATE DEFINER = a @ b PROCEDURE has at most.
+const definer = 8
+
+// System reports whether the statement could change a database that belongs to the server itself, such as that of the
+// accounts. A view on one only reads it, and nobody can change information_schema.
 func (s Statement) System() bool {
+	if change := s.Read(); change.Kind == CreateView {
+		return slices.ContainsFunc(change.Targets, func(n Name) bool { return System(n.Schema) })
+	}
+
 	for i, t := range s.tokens {
-		if t.kind != word && t.kind != name || !system(t.value) {
+		if t.kind != word && t.kind != name || !System(t.value) {
 			continue
 		}
 
@@ -501,8 +516,9 @@ func (s Statement) System() bool {
 	return false
 }
 
-func system(schema string) bool {
-	return slices.ContainsFunc([]string{"mysql", "sys", "information_schema", "performance_schema"}, func(own string) bool {
+// System reports whether a database belongs to the server itself and can be changed.
+func System(schema string) bool {
+	return slices.ContainsFunc([]string{"mysql", "sys", "performance_schema"}, func(own string) bool {
 		return strings.EqualFold(own, schema)
 	})
 }

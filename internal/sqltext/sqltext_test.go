@@ -326,7 +326,11 @@ func TestSeesTheDatabasesOfTheServer(t *testing.T) {
 		"UPDATE a SET b = (SELECT 1 FROM performance_schema.threads)": true,
 		"ALTER TABLE a ADD mysql INT":                                 false,
 		"UPDATE a SET b = 'mysql.user'":                               false,
-		"USE mysql2":                                                  false,
+		"CREATE VIEW a AS SELECT * FROM mysql.user":                   false,
+		"CREATE VIEW sys.a AS SELECT 1":                               true,
+		"SELECT COUNT(*) INTO @a FROM information_schema.tables":      false,
+		"CREATE DEFINER=`a`@`b` PROCEDURE p() DELETE FROM mysql.user": true,
+		"USE mysql2": false,
 	} {
 		if got := split(t, script, mysql())[0].System(); got != want {
 			t.Errorf("%s: %t", script, got)

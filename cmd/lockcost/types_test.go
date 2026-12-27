@@ -163,7 +163,7 @@ func TestRemovesItsServerWhenItIsStopped(t *testing.T) {
 	nothingLeft(t)
 
 	// A run that was killed leaves a container that ends by itself. The next run removes it.
-	docker(t, "run", "--detach", "--label", "org.umpty.lockcost", "--entrypoint", "true", mysqlImage)
+	docker(t, "run", "--label", "org.umpty.lockcost", "--entrypoint", "true", mysqlImage)
 
 	if _, problems, code := program(t, nil, checks, serverOption, mysqlImage, migration); code != 1 {
 		t.Errorf("exit %d: %s", code, problems)
