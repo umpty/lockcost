@@ -141,6 +141,10 @@ func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight,
 
 	if len(stopped) > 0 && len(used) == 0 {
 		verdict = Online
+
+		if j.facts.Bare(j.lab.Full(answer.Statement.Read().Targets[0])) {
+			verdict = Moment
+		}
 	}
 
 	answer.Verdict, answer.Stopped = verdict, used

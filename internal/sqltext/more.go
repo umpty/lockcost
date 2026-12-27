@@ -216,6 +216,19 @@ func (s Statement) Creates() []string {
 	return names
 }
 
+// Rereads reports whether a statement names a table more than once, such as an INSERT that copies a table into itself.
+func (s Statement) Rereads(table string) bool {
+	times := 0
+
+	for i, t := range s.tokens {
+		if (t.kind == word || t.kind == name) && strings.EqualFold(t.value, table) && (i+1 >= len(s.tokens) || !s.tokens[i+1].is(".")) {
+			times++
+		}
+	}
+
+	return times > 1
+}
+
 // Prefix returns the part of an INSERT before its values, which decides whether the server takes it.
 func (s Statement) Prefix() string {
 	at := slices.IndexFunc(s.tokens, func(t token) bool { return t.is("VALUES", "VALUE", "SET") })

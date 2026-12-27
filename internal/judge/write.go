@@ -23,6 +23,8 @@ type writing struct {
 	text string
 	// target is the table that gets the rows of an INSERT.
 	target *sqltext.Name
+	// rereads says that its rows are also read.
+	rereads bool
 	// named are the tables of the statement itself, and reached those that keys, triggers and views add.
 	named   []sqltext.Name
 	reached []sqltext.Name
@@ -90,7 +92,7 @@ func (j *Judge) reaches(ctx context.Context, statement sqltext.Statement, change
 		}
 
 		if found.Exists && !found.View {
-			work.target = &found.Name
+			work.target, work.rereads = &found.Name, statement.Rereads(found.Name.Table)
 		}
 	}
 
@@ -312,22 +314,43 @@ func (j *Judge) spread(ctx context.Context, answer *Answer, work *writing) error
 		return fmt.Errorf("%w: %w", errMadeUp, reach.Refused)
 	}
 
-	swept := j.swept(reach)
-
-	if work.target != nil && j.isLive(*work.target) {
-		alone, err := j.lab.GivesNumbersAlone(ctx, *work.target)
-		if err != nil {
-			return err //nolint:wrapcheck // the lab says what it did
-		}
-
-		if alone && !slices.Contains(swept, work.target.Table) {
-			swept = append(swept, work.target.Table)
-		}
+	swept, err := j.heldUp(ctx, work, reach)
+	if err != nil {
+		return err
 	}
 
 	j.conclude(answer, work, reach, swept)
 
 	return nil
+}
+
+// heldUp lists the tables in use on which others wait: those of which most rows are locked, and the target when it
+// hands out its numbers to one statement at a time.
+func (j *Judge) heldUp(ctx context.Context, work *writing, reach lab.Reach) ([]string, error) {
+	swept := j.swept(reach)
+	if work.target == nil {
+		return swept, nil
+	}
+
+	// The rows that a statement adds are locked too, and nobody else knows them yet.
+	if !work.rereads {
+		swept = slices.DeleteFunc(swept, func(table string) bool { return table == work.target.Table })
+	}
+
+	if j.isFresh(*work.target) || slices.Contains(swept, work.target.Table) {
+		return swept, nil
+	}
+
+	alone, err := j.lab.GivesNumbersAlone(ctx, *work.target)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if alone {
+		swept = append(swept, work.target.Table)
+	}
+
+	return swept, nil
 }
 
 // conclude turns what was seen of a write into a verdict. It is only a moment when nothing speaks against that.
