@@ -165,7 +165,10 @@ func (l *Lab) mostLocked(ctx context.Context, table sqltext.Name, indexes []stri
 
 	defer session.Close() //nolint:errcheck // the session has nothing left to lose
 
-	most := 0.0
+	most, err := l.recorded(ctx, table, total)
+	if err != nil {
+		return 0, err
+	}
 
 	for _, scan := range scans(table, indexes) {
 		var free float64
@@ -179,6 +182,26 @@ func (l *Lab) mostLocked(ctx context.Context, table sqltext.Name, indexes []stri
 	}
 
 	return most, nil
+}
+
+// recorded returns the same from what MySQL itself says about its locks. MariaDB has no such list.
+func (l *Lab) recorded(ctx context.Context, table sqltext.Name, total float64) (float64, error) {
+	if l.Dialect.MariaDB {
+		return 0, nil
+	}
+
+	var most float64
+
+	err := l.pool.QueryRowContext(ctx, `SELECT COALESCE(MAX(locks), 0) FROM (
+		SELECT COUNT(DISTINCT held.lock_data) AS locks FROM performance_schema.data_locks held
+		JOIN performance_schema.threads mover ON mover.thread_id = held.thread_id
+		WHERE mover.processlist_id = ? AND held.object_schema = ? AND held.object_name = ? AND held.lock_type = 'RECORD'
+		AND held.lock_data <> 'supremum pseudo-record' GROUP BY held.index_name) found`, l.movers, table.Schema, table.Table).Scan(&most)
+	if err != nil {
+		return 0, fmt.Errorf("look at the locks of %s: %w", table, err)
+	}
+
+	return min(1, most/total), nil
 }
 
 // untouched reports whether another session can lock every row.

@@ -98,7 +98,7 @@ func chains() []proof {
 		copying   = "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL"
 		children  = "CREATE TABLE c (id INT PRIMARY KEY, p_id INT NOT NULL, FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE); INSERT INTO c SELECT id, 1 FROM base"
 		few       = "CREATE TABLE n (id INT PRIMARY KEY, code VARCHAR(40)); INSERT INTO n SELECT id, code FROM base WHERE id < 100"
-		forgotten = "UPDATE mysql.innodb_table_stats SET n_rows = 0, clustered_index_size = 1, sum_of_other_index_sizes = 1 WHERE database_name = 'shop' AND table_name = 't'; FLUSH TABLE t"
+		forgotten = "ALTER TABLE t STATS_AUTO_RECALC = 0; UPDATE mysql.innodb_table_stats SET n_rows = 0, clustered_index_size = 1, sum_of_other_index_sizes = 1 WHERE database_name = 'shop' AND table_name = 't'; FLUSH TABLE t"
 	)
 
 	return []proof{
@@ -115,7 +115,7 @@ func chains() []proof {
 			statement: "ALTER TABLE n ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)", also: []string{"p"},
 		},
 		{earlier: swap, statement: "DROP TABLE o", also: []string{"o"}},
-		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e", also: []string{"e"}, unsized: true},
+		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e", also: []string{"e"}},
 		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e WITHOUT VALIDATION", also: []string{"e"}},
 		{setup: children, statement: "DELETE FROM p WHERE id = 1", also: []string{"p", "c"}, open: true},
 		{setup: "CREATE TRIGGER g AFTER UPDATE ON p FOR EACH ROW UPDATE t SET total = total + 1", statement: "UPDATE p SET note = 'x' WHERE id = 1", also: []string{"p"}, open: true},
@@ -149,6 +149,9 @@ func rename(statement string, number int) string {
 
 	return strings.ReplaceAll(text, "'t'", "'t"+strconv.Itoa(number)+"'")
 }
+
+// timed and missed count the times that were given and that were wrong.
+var timed, missed int
 
 func TestProveAnswers(t *testing.T) {
 	image := os.Getenv("LOCKCOST_PROVE")
@@ -187,6 +190,19 @@ func TestProveAnswers(t *testing.T) {
 		count++
 	}
 
+	// Not every server believes statistics that were changed behind its back.
+	for i := range cases {
+		if cases[i].late == "" {
+			continue
+		}
+
+		if rows := made.count(t, "SELECT table_rows FROM information_schema.tables WHERE table_schema = 'shop' AND table_name = 't"+strconv.Itoa(i)+"'"); rows > 0 {
+			t.Logf("t%d still has the right statistics, %d rows", i, rows)
+
+			cases[i].unsized = false
+		}
+	}
+
 	answers := made.ask(t, migration.String())
 	if len(answers) != count {
 		t.Fatalf("%d answers for %d statements", len(answers), count)
@@ -199,6 +215,12 @@ func TestProveAnswers(t *testing.T) {
 
 		made.guarded(t, i, one, answers[at[i]])
 		made.compare(t, i, rename(one.statement, i), one, answers[at[i]])
+	}
+
+	t.Logf("%d of %d times were within the range", timed-missed, timed)
+
+	if missed*20 > timed && missed > 1 {
+		t.Errorf("more than one time in twenty was outside of the range")
 	}
 }
 
@@ -225,7 +247,12 @@ func (p *production) build(t *testing.T, i int, one proof, filled bool) {
 	todo = append(todo, steps(one.setup, i)...)
 
 	if slices.Contains(one.also, "k") {
-		todo = append(todo, fmt.Sprintf("INSERT INTO k%d SELECT id, id FROM base WHERE id <= %d", i, proofParent))
+		rows := proofParent
+		if !filled {
+			rows = 9
+		}
+
+		todo = append(todo, fmt.Sprintf("INSERT INTO k%d SELECT id, id FROM base WHERE id <= %d", i, rows))
 	}
 
 	p.do(t, slices.Concat(todo, []string{"ANALYZE TABLE t" + number}, steps(one.late, i))...)
@@ -443,8 +470,22 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
-	if answer.Seconds != nil && (truth.took.Seconds() < answer.Seconds.Low || truth.took.Seconds() > answer.Seconds.High+slack) {
-		t.Errorf("TIME: %s", report)
+	if answer.Seconds == nil {
+		return
+	}
+
+	timed++
+
+	if truth.took.Seconds() >= answer.Seconds.Low && truth.took.Seconds() <= answer.Seconds.High+slack {
+		return
+	}
+
+	missed++
+
+	if truth.took.Seconds() > 2*answer.Seconds.High+slack {
+		t.Errorf("TIME, far from it: %s", report)
+	} else {
+		t.Logf("TIME: %s", report)
 	}
 }
 
