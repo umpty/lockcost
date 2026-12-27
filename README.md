@@ -85,7 +85,9 @@ lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
 
 - The time is an estimate. The low end is the speed of your machine, the high end that of a common cloud volume, 3,000 operations and 125 MB a second, with a table that is not in memory. Other work on production makes it longer.
 - It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
-- It does not judge Aurora, Galera clusters and engines other than InnoDB.
+- Its answers are compared with what a server really does on MySQL 5.7, 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4 and MariaDB 10.5, 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
+- It does not judge Galera clusters and engines other than InnoDB. Aurora changes tables in its own way and needs an empty Aurora server with `--server`.
+- A statement or a schema that names `mysql`, `sys` or `performance_schema` is not run. Dump only your own databases.
 
 ## Development
 
