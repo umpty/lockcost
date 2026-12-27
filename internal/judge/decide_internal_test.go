@@ -1,0 +1,147 @@
+package judge
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/umpty/lockcost/internal/facts"
+	"github.com/umpty/lockcost/internal/lab"
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+const (
+	orders    = "orders"
+	shop      = "shop"
+	addColumn = "ALTER TABLE orders ADD x INT"
+	addIndex  = "ALTER TABLE orders ADD INDEX (x)"
+)
+
+func one(t *testing.T, text string) sqltext.Statement {
+	t.Helper()
+
+	read, err := sqltext.One(text, 1, sqltext.Dialect{Version: 80413})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return read
+}
+
+// took is a sight of two runs, in which readers and writers stood still this long during the second.
+func took(small, large, reads, writes time.Duration) *sight {
+	stall := lab.Stall{Table: sqltext.Name{Table: orders}, Reads: reads, Writes: writes}
+
+	return &sight{
+		runs: []lab.Run{{Took: small}, {Took: large, Stalls: []lab.Stall{stall}}},
+		rows: []int64{1000, 4000}, bytes: []int64{1 << 20, 4 << 20},
+	}
+}
+
+func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	knows := func(algorithm, lock string) word {
+		return word{known: true, clauses: sqltext.Clauses{Algorithm: algorithm, Lock: lock}}
+	}
+
+	for name, test := range map[string]struct {
+		statement string
+		said      word
+		seen      *sight
+		want      Verdict
+		stopped   []string
+	}{
+		"instant":                        {addColumn, knows(instant, ""), took(5*ms, 6*ms, 0, 0), Moment, nil},
+		"instant and it was not tried":   {addColumn, knows(instant, ""), &sight{}, Moment, nil},
+		"online":                         {addIndex, knows(inplace, none), took(100*ms, 400*ms, 5*ms, 5*ms), Online, nil},
+		"online and it was not tried":    {addIndex, knows(inplace, none), &sight{}, Online, nil},
+		"online with a pause at the end": {addIndex, knows(inplace, none), took(50*ms, 200*ms, 120*ms, 120*ms), Online, nil},
+		"said to be online and is not":   {addIndex, knows(inplace, none), took(200*ms, 800*ms, 0, 790*ms), WritesWait, []string{orders}},
+		"shared":                         {addColumn, knows(byCopy, shared), took(200*ms, 800*ms, 0, 790*ms), WritesWait, []string{orders}},
+		"shared and too short to see":    {addColumn, knows(byCopy, shared), took(1*ms, 80*ms, 0, 0), WritesWait, []string{orders}},
+		"exclusive":                      {addColumn, knows(byCopy, exclusive), took(200*ms, 800*ms, 0, 0), AllWait, []string{orders}},
+		"shared in name only":            {"ALTER TABLE orders DROP INDEX x", knows(inplace, shared), took(5*ms, 6*ms, 0, 0), Moment, nil},
+		"no word and seen to lock":       {"TRUNCATE orders", word{}, took(200*ms, 800*ms, 790*ms, 790*ms), AllWait, []string{orders}},
+		"no word and it grows":           {"DROP TABLE orders", word{}, took(5*ms, 60*ms, 0, 0), AllWait, []string{orders}},
+		"no word and nothing seen":       {"OPTIMIZE TABLE orders", word{}, &sight{}, Unjudged, nil},
+		"a rename that was not tried":    {"RENAME TABLE orders TO old", word{}, &sight{}, Moment, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			answer := &Answer{Statement: one(t, test.statement)}
+			decide(answer, &test.said, test.seen)
+
+			if answer.Verdict != test.want || !slices.Equal(answer.Stopped, test.stopped) {
+				t.Errorf("%s on %q, want %s on %q", answer.Verdict, answer.Stopped, test.want, test.stopped)
+			}
+		})
+	}
+}
+
+func TestSeesWhenTheServerTakesAnotherWay(t *testing.T) {
+	t.Parallel()
+
+	at, copied := word{known: true, clauses: sqltext.Clauses{Algorithm: instant}}, word{known: true, clauses: sqltext.Clauses{Algorithm: byCopy}}
+
+	for name, test := range map[string]struct {
+		said word
+		run  lab.Run
+		want bool
+	}{
+		"as said":               {at, lab.Run{}, false},
+		"copied after all":      {at, lab.Run{Copied: 5}, true},
+		"rebuilt after all":     {at, lab.Run{Rebuilt: true}, true},
+		"a copy that is one":    {copied, lab.Run{Copied: 5, Rebuilt: true}, false},
+		"nothing that was said": {word{}, lab.Run{Copied: 5}, false},
+	} {
+		seen := &sight{runs: []lab.Run{test.run}}
+		if got := seen.contradicts(&test.said); got != test.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
+func TestCarriesTheTimeOverToProduction(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: 4000000, Data: 3 << 30, Indexes: 1 << 30}}}
+
+	answer := &Answer{Verdict: WritesWait, Rewrites: true}
+	New(nil, known).estimate(answer, about, took(300*time.Millisecond, time.Second, 0, 0))
+
+	// A thousand times the rows and the bytes, from the faster run on, and the disk on top of the slower one.
+	if answer.Time == nil || answer.Time.Low != 400*time.Second || answer.Time.High < 1500*time.Second || answer.Time.High > 2*time.Hour {
+		t.Errorf("time = %+v", answer.Time)
+	}
+
+	if answer.Disk != 4<<30 {
+		t.Errorf("disk = %d", answer.Disk)
+	}
+
+	unknown := &Answer{Verdict: Online}
+	New(nil, nil).estimate(unknown, about, took(300*time.Millisecond, time.Second, 0, 0))
+
+	if unknown.Time != nil || unknown.Unmeasured == "" {
+		t.Errorf("without facts = %+v", unknown)
+	}
+}
+
+func TestSmallTablesAreMeasuredAsTheyAre(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+
+	for rows, want := range map[int64][]int64{0: {1, 1}, 100: {25, 100}, 1 << 40: {1 << 20, 2000000}} {
+		known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: rows, Data: rows * 16}}}
+		if got := New(nil, known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
+			t.Errorf("%d rows are measured with %d, want %d", rows, got, want)
+		}
+	}
+}

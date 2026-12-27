@@ -1,0 +1,286 @@
+package judge
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/umpty/lockcost/internal/facts"
+	"github.com/umpty/lockcost/internal/lab"
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+// sizing says how large the tables are made for a measurement.
+type sizing struct {
+	table sqltext.Name
+	real  facts.Table
+	known bool
+	// rowBytes is the size of a row without the indexes, or 0.
+	rowBytes int64
+	// ratio is how many times larger the table is in production than the memory for it.
+	ratio float64
+	rows  []int64
+}
+
+// largest returns the target with the most bytes in production, leaving out what the migration made itself.
+func (j *Judge) largest(about *subject) *sizing {
+	chosen := &sizing{}
+
+	for _, target := range about.targets {
+		if about.before[target] == nil || slices.Contains(j.fresh, target) {
+			continue
+		}
+
+		candidate := &sizing{table: target}
+		if j.facts != nil {
+			candidate.real, candidate.known = j.facts.Tables[target.Table]
+			candidate.known = candidate.known && target.Schema == j.facts.Schema
+		}
+
+		if chosen.table.Table == "" || candidate.real.Bytes() > chosen.real.Bytes() {
+			chosen = candidate
+		}
+	}
+
+	return chosen
+}
+
+func (j *Judge) size(about *subject) *sizing {
+	chosen := j.largest(about)
+	if chosen.table.Table == "" {
+		return chosen
+	}
+
+	row := int64(assumedRow)
+	if chosen.known && chosen.real.Rows > 0 {
+		row = max(1, chosen.real.Bytes()/chosen.real.Rows)
+		chosen.rowBytes = chosen.real.Data / chosen.real.Rows
+	}
+
+	if buffer := j.buffer(); buffer > 0 {
+		chosen.ratio = float64(chosen.real.Bytes()) / float64(buffer)
+	}
+
+	large := int64(largeBytes)
+	if chosen.ratio > largeBytes/leastBuffer {
+		large = largerBytes
+	}
+
+	chosen.rows = []int64{min(mostRows/half, smallBytes/row), min(mostRows, large/row)}
+	if chosen.known && chosen.real.Rows < chosen.rows[1] {
+		chosen.rows = []int64{max(1, chosen.real.Rows/(largeBytes/smallBytes)), max(1, chosen.real.Rows)}
+	}
+
+	return chosen
+}
+
+func (j *Judge) buffer() int64 {
+	if j.facts == nil {
+		return 0
+	}
+
+	return j.facts.Buffer()
+}
+
+// decide turns what the server said and what was seen into a verdict. Where the two differ the worse one counts.
+func decide(answer *Answer, said *word, seen *sight) {
+	last, read := seen.last(), answer.Statement.Read()
+	answer.Algorithm, answer.Lock, answer.Why = said.clauses.Algorithm, said.clauses.Lock, said.why
+	answer.Rewrites = last.Copied > 0 || last.Rebuilt && said.known
+	answer.Guard = said.guard
+
+	if !said.known && last.Copied > 0 {
+		answer.Algorithm = byCopy
+	}
+
+	for i := range seen.runs {
+		answer.Measured = append(answer.Measured, Measurement{Rows: seen.rows[i], Bytes: seen.bytes[i], Took: seen.runs[i].Took})
+	}
+
+	if said.known || len(seen.runs) > 0 {
+		answer.Verdict, answer.Stopped = judged(answer, said, seen, read.Targets[0].Table)
+
+		return
+	}
+
+	if quick(read.Kind) {
+		answer.Verdict = Moment
+
+		return
+	}
+
+	answer.Verdict = Unjudged
+	answer.Reason = "the server has no way to ask how it does this, and it was not seen on rows"
+}
+
+// judged returns the verdict on what the server explained or what was seen on rows, and the tables that others wait for.
+func judged(answer *Answer, said *word, seen *sight, target string) (verdict Verdict, stopped []string) {
+	last := seen.last()
+	unseen := len(seen.runs) == 0 && said.clauses.Algorithm != instant
+
+	if !answer.Rewrites && !seen.grows() && !unseen {
+		return Moment, nil
+	}
+
+	writes, reads := waiting(said, last, target)
+
+	switch {
+	case len(reads) > 0:
+		return AllWait, reads
+	case len(writes) > 0:
+		return WritesWait, writes
+	case !said.known && last.Took < tellable:
+		return AllWait, []string{target}
+	default:
+		return Online, nil
+	}
+}
+
+// waiting lists the tables that writers and that readers wait for, by what the server says and by what was seen.
+func waiting(said *word, last *lab.Run, target string) (writes, reads []string) {
+	writes, reads = stopped(last, lab.Writing, said.least()), stopped(last, lab.Reading, said.least())
+
+	if said.clauses.Lock == shared || said.clauses.Lock == exclusive {
+		writes = add(writes, target)
+	}
+
+	if said.clauses.Lock == exclusive {
+		reads = add(reads, target)
+	}
+
+	return writes, reads
+}
+
+func add(tables []string, table string) []string {
+	if slices.Contains(tables, table) {
+		return tables
+	}
+
+	return append(tables, table)
+}
+
+// quick tells which kinds only change names or definitions, and are done when they have their lock.
+func quick(kind sqltext.Kind) bool {
+	return slices.Contains([]sqltext.Kind{
+		sqltext.RenameTable, sqltext.CreateTrigger, sqltext.DropTrigger, sqltext.CreateView, sqltext.DropView, sqltext.CreateTable,
+	}, kind)
+}
+
+// estimate carries the measurement over to the size of the table in production.
+func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
+	if answer.Verdict == Moment || answer.Verdict == Unjudged || len(seen.runs) == 0 {
+		return
+	}
+
+	size := j.size(about)
+	if !size.known {
+		answer.Unmeasured = "because the size of " + size.table.Table + " in production is not known without --facts"
+
+		return
+	}
+
+	// Another program on this machine only makes a run slower, so the faster of the two is the better low end.
+	low := math.Inf(1)
+
+	for i := range seen.runs {
+		scale, _ := size.scale(seen.rows[i], seen.bytes[i])
+		low = min(low, seen.runs[i].Took.Seconds()*scale)
+	}
+
+	last := len(seen.runs) - 1
+	_, large := size.scale(seen.rows[last], seen.bytes[last])
+
+	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
+	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
+
+	if answer.Rewrites {
+		// The old table is read, the new one is written to its place, to the doublewrite buffer and to the log.
+		const written = 3
+
+		disk = max(disk, float64(size.real.Data+written*size.real.Bytes())/DiskBytes)
+		answer.Disk = size.real.Bytes()
+	} else {
+		// The table is read, after the pages of it that changed in memory were written to the disk.
+		disk = max(disk, float64(size.real.Data+min(size.real.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes)
+		answer.Disk = int64(float64(max(seen.grown, 0)) * large)
+	}
+
+	answer.Time = &Range{Low: span(low * lowEnd), High: span(busy + disk)}
+}
+
+// scale is how many times larger the table is in production, by rows or by bytes, the smaller of the two first.
+func (s *sizing) scale(rows, bytes int64) (small, large float64) {
+	byRows := float64(s.real.Rows) / float64(max(rows, 1))
+	bySize := float64(s.real.Bytes()) / float64(max(bytes, 1))
+
+	return max(1, min(byRows, bySize)), max(1, byRows, bySize)
+}
+
+func span(seconds float64) time.Duration {
+	return time.Duration(min(seconds, math.MaxInt64/float64(time.Second)/half) * float64(time.Second))
+}
+
+// note adds what has to be known besides the lock and the time.
+func (j *Judge) note(answer *Answer, about *subject) {
+	works := slices.Contains([]Verdict{Online, WritesWait, AllWait}, answer.Verdict)
+
+	if works && answer.Lock == none && (answer.Algorithm == inplace || answer.Algorithm == nocopy) {
+		answer.Notes = append(answer.Notes, Note{
+			Code: "log",
+			Text: "fails with error 1799 when others change more than " + j.logSize() + " in the meantime (innodb_online_alter_log_max_size)",
+		})
+	}
+
+	if works && (j.facts == nil || j.facts.Logged() || j.facts.Replicas > 0) {
+		answer.Notes = append(answer.Notes, Note{
+			Code: "replicas", Text: "replicas start it when it is done here, and fall behind by as long as it takes",
+		})
+	}
+
+	for _, target := range about.targets {
+		answer.Notes = append(answer.Notes, refusals(about, target)...)
+	}
+}
+
+func refusals(about *subject, target sqltext.Name) []Note {
+	before, after := about.before[target], about.after[target]
+	if before == nil || after == nil {
+		return nil
+	}
+
+	found := before.Refusals(after, target)
+	notes := make([]Note, 0, len(found))
+
+	for _, refusal := range found {
+		notes = append(notes, Note(refusal))
+	}
+
+	return notes
+}
+
+func (j *Judge) logSize() string {
+	if j.facts == nil || j.facts.Settings["innodb_online_alter_log_max_size"] == "" {
+		return "128 MB, or what the server is set to,"
+	}
+
+	return Bytes(j.facts.LogSize())
+}
+
+// Bytes writes a size for people.
+func Bytes(size int64) string {
+	const step = 1024
+
+	value := float64(size)
+
+	for _, unit := range []string{"bytes", "KB", "MB", "GB"} {
+		if value < step {
+			return strings.TrimSuffix(fmt.Sprintf("%.1f", value), ".0") + " " + unit
+		}
+
+		value /= step
+	}
+
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", value), ".0") + " TB"
+}

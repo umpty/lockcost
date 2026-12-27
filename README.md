@@ -24,9 +24,68 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/loc
 
 ## Usage
 
+lockcost never connects to production. It prints questions that you ask there yourself, and runs the migration on a scratch server in Docker, of the same version and with rows it makes up:
+
 ```sh
-lockcost
+lockcost questions | mysql --batch --raw --skip-column-names shop > facts.json
+mysqldump --no-data --skip-lock-tables shop > schema.sql
+lockcost check --facts facts.json --schema schema.sql migration.sql
 ```
+
+```
+MySQL 8.4.13 on mysql:8.4.13, the version of production
+
+1  ALTER TABLE orders ADD COLUMN paid_at DATETIME  line 1
+   ok         done in a moment (INSTANT)
+   waits for  each open transaction that used orders
+   run as     ALTER TABLE orders ADD COLUMN paid_at DATETIME, ALGORITHM=INSTANT
+
+2  ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL  line 2
+   LOCKS      writes to orders stand still, reads go on (COPY, the table is written anew)
+   time       51 s to 10 min (here 1 s for 500,812 rows, 68 MB)
+   because    ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. LOCK=NONE is not supported. Reason: COPY algorithm requires a lock
+   waits for  each open transaction that used orders
+   needs      10.5 GB of free disk until it is done
+   note       replicas start it when it is done here, and fall behind by as long as it takes
+
+A statement that waits keeps every later query on those tables waiting too. Give up in time: SET SESSION lock_wait_timeout = 5
+A transaction was open for 2 min when production was asked
+2 statements, 1 that locks for longer than 1s or fails
+```
+
+`run as` is the same statement in a form that the server refuses when it cannot do it that way.
+
+The questions need a user with `SELECT` and `PROCESS`. They change nothing, wait at most 2 seconds for a table, and the answers hold names, sizes and settings, no rows. Without `--facts`, name the version yourself. The locks are then known, the time is not:
+
+```sh
+lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
+```
+
+`--server mysql://user@host:port` uses an empty server of yours instead of Docker, with the password in `LOCKCOST_PASSWORD`. `lockcost check --help` describes every option.
+
+### In a script
+
+`--json` writes one document. A lock of up to `--limit`, one second by default, is no finding.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing locks for longer than the limit |
+| 1 | A statement does, or fails |
+| 2 | Wrong usage |
+| 3 | Something was not judged, or the check could not finish |
+
+### How it knows
+
+- It asks the server, by trying each algorithm and lock from the best to the worst.
+- It runs the statement on made-up rows in two sizes while other sessions read and write, and sees who stands still. Where the two differ, the worse one counts.
+- It runs the statement next to open transactions and sees which ones it waits for.
+- It gives the tables what their definition does not show, such as the hidden column that a dropped full text index leaves behind, after which MySQL refuses `INSTANT`.
+
+### What to know
+
+- The time is an estimate. The low end is the speed of your machine, the high end that of a common cloud volume, 3,000 operations and 125 MB a second. Other work on production makes it longer.
+- It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
+- It does not judge Aurora, Galera clusters and engines other than InnoDB.
 
 ## Development
 
