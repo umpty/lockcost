@@ -14,7 +14,10 @@ import (
 
 const start = `{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n"
 
-const mode = "sql_mode"
+const (
+	mode = "sql_mode"
+	shop = "shop"
+)
 
 const end = `{"end": 1}` + "\n"
 
@@ -49,7 +52,7 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 
 	hidden := lab.Hidden{RowFormat: "Dynamic", DocumentID: true, Versions: 4, Stored: 3}
 	want := &facts.Facts{
-		Version: "8.4.13", Build: "MySQL Community Server - GPL", Schema: "shop", Oldest: 75 * time.Second, Replicas: 2,
+		Version: "8.4.13", Build: "MySQL Community Server - GPL", Schema: shop, Oldest: 75 * time.Second, Replicas: 2,
 		Settings: map[string]string{
 			"log_bin": "ON", "innodb_buffer_pool_size": "134217728", "innodb_online_alter_log_max_size": "1048576", mode: "STRICT_TRANS_TABLES",
 		},
@@ -60,7 +63,7 @@ func TestReadsWhatProductionAnswered(t *testing.T) {
 		t.Errorf("got  %+v\nwant %+v", known, want)
 	}
 
-	if got := known.Hidden()[sqltext.Name{Schema: "shop", Table: "orders"}]; got != hidden {
+	if got := known.Hidden()[sqltext.Name{Schema: shop, Table: "orders"}]; got != hidden {
 		t.Errorf("hidden = %+v", got)
 	}
 }
@@ -82,6 +85,22 @@ func TestKnowsTheSettingsThatMatter(t *testing.T) {
 
 	if got := known.ServerSettings(); !reflect.DeepEqual(got, map[string]string{mode: "ANSI"}) {
 		t.Errorf("settings = %v", got)
+	}
+}
+
+func TestFollowsATableToItsNewName(t *testing.T) {
+	t.Parallel()
+
+	name := func(schema, table string) sqltext.Name { return sqltext.Name{Schema: schema, Table: table} }
+	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{"a": {Rows: 1}, "b": {Rows: 2}}}
+
+	known.Rename(name(shop, "a"), name(shop, "c"))
+	known.Rename(name(shop, "b"), name("other", "b"))
+	known.Rename(name("other", "c"), name(shop, "d"))
+	known.Rename(name(shop, "gone"), name(shop, "e"))
+
+	if want := map[string]facts.Table{"c": {Rows: 1}}; !reflect.DeepEqual(known.Tables, want) {
+		t.Errorf("tables = %+v, want %+v", known.Tables, want)
 	}
 }
 

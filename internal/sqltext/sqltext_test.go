@@ -221,6 +221,9 @@ func TestPutsTheClausesWhereTheServerTakesThem(t *testing.T) {
 		"CREATE INDEX i ON a (b) LOCK=NONE": "CREATE INDEX i ON a (b) ALGORITHM=X LOCK=Y",
 		"DROP INDEX `i;` ON x.a":            "ALTER TABLE `x`.`a` DROP INDEX `i;`, ALGORITHM=X, LOCK=Y",
 		"DROP INDEX IF EXISTS i ON a":       "ALTER TABLE `a` DROP INDEX IF EXISTS i, ALGORITHM=X, LOCK=Y",
+		"OPTIMIZE TABLE x.a":                "ALTER TABLE `x`.`a` FORCE, ALGORITHM=X, LOCK=Y",
+		"OPTIMIZE TABLE a, b":               "",
+		"OPTIMIZE LOCAL TABLE a":            "",
 		"TRUNCATE a":                        "",
 	} {
 		got, _ := split(t, script, mysql())[0].Guard(sqltext.Clauses{Algorithm: "X", Lock: "Y"})
@@ -280,6 +283,29 @@ func TestWritesAStatementOnOneLine(t *testing.T) {
 
 		if got := statement.OneLine() + " " + strconv.FormatBool(same); got != want {
 			t.Errorf("%q: got %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestKnowsWhatBelongsToASchema(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"CREATE DATABASE IF NOT EXISTS `my db`": "my db",
+		"CREATE SCHEMA a":                       "a",
+		"CREATE DATABASE":                       "",
+		"CREATE TABLE a (b INT)":                "",
+	} {
+		if got, creates := split(t, script, mysql())[0].CreatesDatabase(); got != want || creates != (want != "") {
+			t.Errorf("%s: %q", script, got)
+		}
+	}
+
+	for script, want := range map[string]bool{
+		"CREATE PROCEDURE p() SELECT 1": true, "SET a = 1": true, "SET GLOBAL a = 1": false, "SET PASSWORD = 'x'": false, "GRANT ALL ON a TO b": false,
+	} {
+		if got := split(t, script, mysql())[0].Builds(); got != want {
+			t.Errorf("%s: %t", script, got)
 		}
 	}
 }

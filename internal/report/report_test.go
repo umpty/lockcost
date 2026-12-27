@@ -146,6 +146,50 @@ func TestWritesTheReportForPrograms(t *testing.T) {
 	}
 }
 
+func TestWritesTimesTheWayPeopleSayThem(t *testing.T) {
+	t.Parallel()
+
+	for want, took := range map[string]judge.Range{
+		"less than 1 s\n":     {Low: time.Millisecond, High: time.Second / 2},
+		"5 s to 80 s\n":       {Low: 5 * time.Second, High: 80 * time.Second},
+		"2 min to 89 min\n":   {Low: 2 * time.Minute, High: 89 * time.Minute},
+		"2 hours to 3 days\n": {Low: 2 * time.Hour, High: 72 * time.Hour},
+	} {
+		var out strings.Builder
+
+		found := locked(t)
+		found.Answers = found.Answers[:1]
+		found.Answers[0].Time, found.Answers[0].Measured = &took, nil
+
+		if err := found.Text(&out, false); err != nil || !strings.Contains(out.String(), "time       "+want) {
+			t.Errorf("no %q in\n%s", want, out.String())
+		}
+	}
+}
+
+func TestCountsOneAsOne(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	found := locked(t)
+	found.Answers, found.Unread = found.Answers[:1], nil
+
+	if err := found.Text(&out, false); err != nil || !strings.HasSuffix(out.String(), "\n1 statement, 1 that locks for longer than 1s or fails\n") {
+		t.Errorf("%v:\n%s", err, out.String())
+	}
+
+	out.Reset()
+
+	found.Answers = locked(t).Answers[1:2]
+	found.Answers[0].Guard = "ALTER TABLE 'open"
+
+	if err := found.Text(&out, false); err != nil || strings.Contains(out.String(), "run as") ||
+		!strings.HasSuffix(out.String(), "\n1 statement, none that locks for longer than 1s\n") {
+		t.Errorf("%v:\n%s", err, out.String())
+	}
+}
+
 func TestSaysWhenProductionWasNotAsked(t *testing.T) {
 	t.Parallel()
 

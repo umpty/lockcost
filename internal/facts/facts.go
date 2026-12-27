@@ -209,6 +209,21 @@ func (f *Facts) on(setting string) bool {
 	return strings.EqualFold(f.Settings[setting], "ON") || f.Settings[setting] == "1"
 }
 
+// Rename lets a table be found under the name that the migration gives it.
+func (f *Facts) Rename(from, to sqltext.Name) {
+	if f == nil || from.Schema != f.Schema {
+		return
+	}
+
+	if table, known := f.Tables[from.Table]; known {
+		delete(f.Tables, from.Table)
+
+		if to.Schema == f.Schema {
+			f.Tables[to.Table] = table
+		}
+	}
+}
+
 // Logged says that the server writes what replicas follow.
 func (f *Facts) Logged() bool { return f.on("log_bin") }
 

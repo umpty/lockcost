@@ -24,6 +24,12 @@ const (
 	factsOption  = "--facts"
 	schemaOption = "--schema"
 	windows      = "windows"
+	waits        = "writes wait"
+	online       = "online"
+	moment       = "moment"
+	free         = "free"
+	unjudged     = "not judged"
+	password     = "LOCKCOST_PASSWORD=lab"
 	setting      = "--env"
 	useShop      = "USE shop"
 	checks       = "check"
@@ -97,15 +103,15 @@ func TestJudgesAMigration(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
 
-	const waits, online, moment, free = "writes wait", "online", "moment", "free"
-
-	// MariaDB takes a new column at once on a table that once had a full text index, and MySQL does not.
+	// MariaDB copies a table while others write to it, and takes a new column at once on a table that once had
+	// a full text index. MySQL does neither.
 	for name, test := range map[string]struct {
 		facts string
+		large string
 		posts string
 	}{
-		mysqlImage:        {facts(mysqlVersion, mysqlBuild, 6), online},
-		"mariadb:11.8.10": {facts("11.8.10-MariaDB-log", "mariadb.org binary distribution", 5), moment},
+		mysqlImage:        {facts(mysqlVersion, mysqlBuild, 6), waits, online},
+		"mariadb:11.8.10": {facts("11.8.10-MariaDB-log", "mariadb.org binary distribution", 5), online, moment},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -131,12 +137,14 @@ func TestJudgesAMigration(t *testing.T) {
 				verdicts = append(verdicts, document.Statements[i].Verdict)
 			}
 
-			want := []string{free, moment, waits, online, test.posts, online, free, free, waits, moment, "fails", "not judged", moment, moment}
+			want := []string{free, moment, test.large, online, test.posts, online, free, free, waits, moment, "fails", unjudged, moment, moment}
 			if !slices.Equal(verdicts, want) {
-				t.Fatalf("got  %q\nwant %q\n%s", verdicts, want, out)
+				t.Fatalf("got  %q\nwant %q", verdicts, want)
 			}
 
-			largeCopy(t, &document.Statements[2])
+			if test.large == waits {
+				largeCopy(t, &document.Statements[2])
+			}
 
 			if added := &document.Statements[1]; !strings.Contains(added.Guard, "ALGORITHM=INSTANT") || len(added.Waits) == 0 {
 				t.Errorf("an instant change = %+v", added)
@@ -172,22 +180,76 @@ func nothingLeft(t *testing.T) {
 	}
 }
 
+func TestFollowsTheSettingsOfProduction(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	directory := t.TempDir()
+	known := strings.Replace(facts(mysqlVersion, mysqlBuild, 5), `{"variable": "log_bin", "value": "ON"}`, `{"variable": "old_alter_table", "value": "ON"}`, 1)
+
+	out, problems, code := program(t, nil, checks, "--json", factsOption, save(t, directory, "facts.json", known), schemaOption,
+		save(t, directory, "schema.sql", shop), save(t, directory, "migration.sql", "ALTER TABLE orders ADD INDEX by_time (created_at);\n"))
+	if code != 1 {
+		t.Fatalf("exit %d: %s", code, problems)
+	}
+
+	var document answers
+
+	check(t, json.Unmarshal([]byte(out), &document))
+
+	if answer := &document.Statements[0]; answer.Verdict != waits || answer.Algo != "COPY" {
+		t.Errorf("with old_alter_table: %+v", answer)
+	}
+}
+
 func TestTellsWhyAServerDoesNotStart(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
 
 	directory := t.TempDir()
 	migration := save(t, directory, "migration.sql", "DROP TABLE t;\n")
-	strange := strings.Replace(facts(mysqlVersion, mysqlBuild, 5), `"sql_mode", "value": "STRICT_TRANS_TABLES"`, `"innodb_page_size", "value": "1000"`, 1)
+	strange := strings.Replace(facts(mysqlVersion, mysqlBuild, 5), "STRICT_TRANS_TABLES", "NO_SUCH_MODE", 1)
 	started := time.Now()
 
 	_, problems, code := program(t, nil, checks, factsOption, save(t, directory, "facts.json", strange), migration)
-	if code != 3 || !strings.Contains(problems, "the scratch server did not start") || !strings.Contains(strings.ToLower(problems), "page") {
+	if code != 3 || !strings.Contains(problems, "the scratch server did not start") || !strings.Contains(problems, "NO_SUCH_MODE") {
 		t.Errorf("exit %d: %s", code, problems)
 	}
 
 	if took := time.Since(started); took > 4*time.Minute {
 		t.Errorf("it took %v to find out", took)
+	}
+
+	nothingLeft(t)
+}
+
+func TestRefusesAServerThatCannotTell(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	directory := t.TempDir()
+	migration := save(t, directory, "migration.sql", "DROP TABLE t;\n")
+	older := save(t, directory, "facts.json", facts("8.4.12", mysqlBuild, 5))
+	blind := "mysql://root@" + produce(t, "mariadb:11.8.10").address
+
+	for _, test := range []struct {
+		arguments []string
+		stderr    string
+	}{
+		{[]string{serverOption, blind, migration}, "start MariaDB with --performance-schema=ON"},
+		{[]string{serverOption, mysqlImage, factsOption, older, migration}, "production has 8.4.12, the scratch server 8.4.13"},
+		{[]string{serverOption, mysqlImage, save(t, directory, "empty.sql", "-- nothing\n")}, "there is no statement in it"},
+		{[]string{serverOption, "mysql:0.0.0", migration}, "the scratch server did not start"},
+	} {
+		_, problems, code := program(t, []string{password}, slices.Concat([]string{checks}, test.arguments)...)
+		if code != 3 || !strings.Contains(problems, test.stderr) {
+			t.Errorf("%q: exit %d: %s", test.arguments, code, problems)
+		}
+	}
+
+	out, problems, code := program(t, nil, checks, "--other-version", serverOption, mysqlImage, factsOption, older, migration)
+	if code != 1 || !strings.Contains(out, "FAILS") {
+		t.Errorf("--other-version: exit %d: %s\n%s", code, problems, out)
 	}
 
 	nothingLeft(t)
@@ -206,7 +268,7 @@ func TestUsesAServerThatRunsAndLeavesItAsItWas(t *testing.T) {
 	}
 	before := databases()
 
-	out, problems, code := program(t, []string{"LOCKCOST_PASSWORD=lab"}, arguments...)
+	out, problems, code := program(t, []string{password}, arguments...)
 	if code != 0 || !strings.Contains(out, "Production was not asked") || !strings.Contains(out, "a table can refuse INSTANT") {
 		t.Errorf("exit %d: %s\n%s", code, out, problems)
 	}
@@ -222,7 +284,7 @@ func TestUsesAServerThatRunsAndLeavesItAsItWas(t *testing.T) {
 
 	made.do(t, "CREATE TABLE precious (id INT)")
 
-	_, problems, code = program(t, []string{"LOCKCOST_PASSWORD=lab"}, arguments...)
+	_, problems, code = program(t, []string{password}, arguments...)
 	if code != 3 || !strings.Contains(problems, "holds other databases, and a scratch server has to be empty: shop") {
 		t.Errorf("a server in use: exit %d: %s", code, problems)
 	}
@@ -238,6 +300,11 @@ type seconds struct {
 	High float64 `json:"high"`
 }
 
+type noted struct {
+	Text string `json:"text"`
+	SQL  string `json:"sql"`
+}
+
 type answered struct {
 	Verdict string    `json:"verdict"`
 	SQL     string    `json:"sql"`
@@ -249,6 +316,7 @@ type answered struct {
 	Guard   string    `json:"guard"`
 	Waits   []waiting `json:"waits"`
 	Seconds *seconds  `json:"seconds"`
+	Notes   []noted   `json:"notes"`
 }
 
 type named struct {

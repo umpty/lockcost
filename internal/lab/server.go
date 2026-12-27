@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -136,11 +137,17 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 		return nil, err
 	}
 
+	if err := fetch(ctx, options); err != nil {
+		return nil, err
+	}
+
 	options.Progress("starting " + options.Server + " in Docker")
 
 	password := rand.Text()[:passwordSize]
+	s.container, s.Own = "lockcost-"+strings.ToLower(rand.Text()), true
+
 	arguments := []string{
-		"run", "--detach", "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"run", "--detach", "--pull", "never", "--name", s.container, "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
 		setting, "MYSQL_ROOT_PASSWORD", setting, "MARIADB_ROOT_PASSWORD", setting, "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
 		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",
@@ -150,24 +157,66 @@ func (s *Server) start(ctx context.Context, options Options) (*url.URL, error) {
 		arguments = append(arguments, "--loose-"+strings.ReplaceAll(name, "_", "-")+"="+options.Settings[name])
 	}
 
-	run := docker(ctx, arguments...)
+	// Docker makes the container also when its client is stopped halfway, so this is not stopped with the rest.
+	starting, cancel := context.WithTimeout(context.WithoutCancel(ctx), startLimit)
+	defer cancel()
+
+	run := docker(starting, arguments...)
+	run.SysProcAttr = ownGroup()
 	run.Env = append(os.Environ(), "MYSQL_ROOT_PASSWORD="+password, "MARIADB_ROOT_PASSWORD="+password, "MYSQL_ROOT_HOST=%")
 
-	container, err := output(run)
-	if err != nil {
+	if _, err := output(run); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStart, err)
 	}
 
-	s.container, s.Own = container, true
-
-	port, err := output(docker(ctx, "port", container, "3306/tcp"))
+	host, err := s.published(ctx)
 	if err != nil {
-		return nil, s.died(ctx)
+		return nil, err
 	}
 
-	first, _, _ := strings.Cut(port, "\n")
+	return &url.URL{Scheme: system, User: url.UserPassword("root", password), Host: host}, nil
+}
 
-	return &url.URL{Scheme: system, User: url.UserPassword("root", password), Host: first}, nil
+// published returns the address of the container. A busy Docker says nothing for a while, and without an address
+// the driver would go to the usual port, where a server of somebody else can be.
+func (s *Server) published(ctx context.Context) (string, error) {
+	for started := time.Now(); ; time.Sleep(retryEvery) {
+		ports, err := output(docker(ctx, "port", s.container, "3306/tcp"))
+		first, _, _ := strings.Cut(ports, "\n")
+
+		if _, port, malformed := net.SplitHostPort(first); err == nil && malformed == nil && port != "" {
+			return first, nil
+		}
+
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w: %w", ErrStart, ctx.Err())
+		}
+
+		if !s.runs(ctx) || time.Since(started) > startLimit {
+			return "", s.died(ctx)
+		}
+	}
+}
+
+func (s *Server) runs(ctx context.Context) bool {
+	running, err := output(docker(ctx, "inspect", "--format", "{{.State.Running}}", s.container))
+
+	return err == nil && running == "true"
+}
+
+// fetch gets the image when it is not there yet.
+func fetch(ctx context.Context, options Options) error {
+	if _, err := output(docker(ctx, "image", "inspect", options.Server)); err == nil {
+		return nil
+	}
+
+	options.Progress("fetching " + options.Server)
+
+	if _, err := output(docker(ctx, "pull", "--quiet", options.Server)); err != nil {
+		return fmt.Errorf("%w: %w", ErrStart, err)
+	}
+
+	return nil
 }
 
 // sweep removes what a run left behind that was killed. Its container ended by itself.
@@ -268,8 +317,7 @@ func (s *Server) answers(ctx context.Context) error {
 			return fmt.Errorf("connect to %s: %w", s.Name, err)
 		}
 
-		running, gone := output(docker(ctx, "inspect", "--format", "{{.State.Running}}", s.container))
-		if gone != nil || running != "true" {
+		if !s.runs(ctx) {
 			return s.died(ctx)
 		}
 

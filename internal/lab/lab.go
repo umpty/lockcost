@@ -74,9 +74,10 @@ func Prepare(ctx context.Context, server *Server, schema string, hidden map[sqlt
 	return lab, nil
 }
 
-// loose lets the administrating session build what an older server or another mode allowed.
+// loose lets the administrating session build what an older server or another mode allowed,
+// but not with another engine than the one that is asked for.
 func (l *Lab) loose(ctx context.Context) error {
-	return each(ctx, l.admin, "SET SESSION sql_mode = ''", "SET SESSION foreign_key_checks = 0", "SET SESSION unique_checks = 0",
+	return each(ctx, l.admin, looseMode, "SET SESSION foreign_key_checks = 0", "SET SESSION unique_checks = 0",
 		"SET SESSION innodb_strict_mode = 0")
 }
 
@@ -103,7 +104,10 @@ func each(ctx context.Context, session *sql.Conn, statements ...string) error {
 	return nil
 }
 
-const shortLength = 80
+const (
+	shortLength = 80
+	looseMode   = "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'"
+)
 
 // Short cuts a statement to what fits on a line.
 func Short(statement string) string {
@@ -191,6 +195,7 @@ type Found struct {
 	Name   sqltext.Name
 	View   bool
 	Exists bool
+	Engine string
 }
 
 // Find looks for a table or a view.
@@ -199,8 +204,8 @@ func (l *Lab) Find(ctx context.Context, name sqltext.Name) (Found, error) {
 
 	var kind string
 
-	err := l.pool.QueryRowContext(ctx, `SELECT table_schema, table_name, table_type FROM information_schema.tables
-		WHERE table_schema = ? AND table_name = ?`, found.Name.Schema, found.Name.Table).Scan(&found.Name.Schema, &found.Name.Table, &kind)
+	err := l.pool.QueryRowContext(ctx, `SELECT table_schema, table_name, table_type, COALESCE(engine, '') FROM information_schema.tables
+		WHERE table_schema = ? AND table_name = ?`, found.Name.Schema, found.Name.Table).Scan(&found.Name.Schema, &found.Name.Table, &kind, &found.Engine)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found, nil
 	}

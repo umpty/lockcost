@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -30,16 +31,18 @@ type table struct {
 type Snapshot struct {
 	tables []table
 	others []sqltext.Name
+	// views holds the query of every view.
+	views map[sqltext.Name]string
 }
 
-// Names lists every table that was there when the snapshot was taken.
+// Names lists every table and view that was there when the snapshot was taken.
 func (s *Snapshot) Names() []sqltext.Name {
 	names := slices.Clone(s.others)
 	for _, kept := range s.tables {
 		names = append(names, kept.name)
 	}
 
-	return names
+	return slices.AppendSeq(names, maps.Keys(s.views))
 }
 
 // Snapshot keeps the definition of these tables. Tables that are not there are skipped.
@@ -50,6 +53,10 @@ func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, er
 	}
 
 	snapshot := &Snapshot{}
+
+	if snapshot.views, err = l.views(ctx); err != nil {
+		return nil, err
+	}
 
 	for _, name := range all {
 		if !slices.Contains(names, name) {
@@ -230,7 +237,90 @@ func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context
 		}
 	}
 
+	if err := l.show(ctx, snapshot.views); err != nil {
+		return err
+	}
+
 	return each(ctx, l.admin, "USE "+sqltext.Quote(l.Schema))
+}
+
+func (l *Lab) views(ctx context.Context) (map[sqltext.Name]string, error) {
+	rows, err := l.pool.QueryContext(ctx, `SELECT table_schema, table_name, view_definition FROM information_schema.views
+		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')`)
+	if err != nil {
+		return nil, fmt.Errorf("read the views: %w", err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	views := map[sqltext.Name]string{}
+
+	for rows.Next() {
+		var (
+			name  sqltext.Name
+			query string
+		)
+
+		if err := rows.Scan(&name.Schema, &name.Table, &query); err != nil {
+			return nil, fmt.Errorf("read the views: %w", err)
+		}
+
+		views[name] = query
+	}
+
+	return views, rows.Err() //nolint:wrapcheck // it cannot be about anything else
+}
+
+// show leaves exactly these views.
+func (l *Lab) show(ctx context.Context, views map[sqltext.Name]string) error {
+	now, err := l.views(ctx)
+	if err != nil {
+		return err
+	}
+
+	for name, query := range now {
+		if views[name] == query {
+			continue
+		}
+
+		if err := each(ctx, l.admin, "DROP VIEW "+name.String()); err != nil {
+			return err
+		}
+	}
+
+	var missing []sqltext.Name
+
+	for name, query := range views {
+		if now[name] != query {
+			missing = append(missing, name)
+		}
+	}
+
+	return l.compose(ctx, missing, views)
+}
+
+// compose makes views that can be built on each other, in the order that works.
+func (l *Lab) compose(ctx context.Context, missing []sqltext.Name, views map[sqltext.Name]string) error {
+	for len(missing) > 0 {
+		var (
+			left     []sqltext.Name
+			problems []error
+		)
+
+		for _, name := range missing {
+			if err := each(ctx, l.admin, "CREATE VIEW "+name.String()+" AS "+views[name]); err != nil {
+				left, problems = append(left, name), append(problems, err)
+			}
+		}
+
+		if len(left) == len(missing) {
+			return errors.Join(problems...)
+		}
+
+		missing = left
+	}
+
+	return nil
 }
 
 // clear removes all tables but these.
@@ -257,7 +347,7 @@ func (l *Lab) clear(ctx context.Context, others []sqltext.Name) error {
 func (l *Lab) arm(ctx context.Context, kept *table) error {
 	for _, trigger := range kept.triggers {
 		mode := "SET SESSION sql_mode = '" + trigger[0] + "'"
-		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), mode, trigger[1], "SET SESSION sql_mode = ''"); err != nil {
+		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), mode, trigger[1], looseMode); err != nil {
 			return err
 		}
 	}

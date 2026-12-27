@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/umpty/lockcost/internal/facts"
 	"github.com/umpty/lockcost/internal/lab"
@@ -143,6 +144,8 @@ func (j *Judge) remember(ctx context.Context, about *subject) error {
 		if at := slices.Index(j.fresh, j.lab.Full(from)); at >= 0 {
 			j.fresh[at] = j.lab.Full(to)
 		}
+
+		j.facts.Rename(j.lab.Full(from), j.lab.Full(to))
 	}
 
 	return nil
@@ -206,7 +209,7 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 		}
 
 		if found.Exists && !found.View {
-			err = j.lab.Match(ctx, found.Name)
+			err = errors.Join(j.stored(found), j.lab.Match(ctx, found.Name))
 			if err != nil {
 				return fmt.Errorf("%s: %w", found.Name.Table, err)
 			}
@@ -214,6 +217,24 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 
 		if !slices.Contains(about.targets, found.Name) {
 			about.targets = append(about.targets, found.Name)
+		}
+	}
+
+	return nil
+}
+
+var errEngine = errors.New("only tables of InnoDB are judged")
+
+// stored refuses a table of another engine, on the scratch server or in production.
+func (j *Judge) stored(found lab.Found) error {
+	engines := []string{found.Engine}
+	if j.facts != nil && found.Name.Schema == j.facts.Schema {
+		engines = append(engines, j.facts.Tables[found.Name.Table].Engine)
+	}
+
+	for _, engine := range engines {
+		if engine != "" && !strings.EqualFold(engine, "InnoDB") {
+			return fmt.Errorf("%w, and this is %s", errEngine, engine)
 		}
 	}
 

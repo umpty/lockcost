@@ -87,9 +87,16 @@ func (s Statement) clauses() []clause {
 func (s Statement) Guard(clauses Clauses) (string, bool) {
 	bare := s.without()
 
-	kind := s.Read().Kind
+	change := s.Read()
+	kind := change.Kind
+
 	if kind == AlterTable {
 		return bare.guardAlter(clauses), true
+	}
+
+	// InnoDB carries OPTIMIZE out as this. With LOCAL it stays out of the log, which ALTER TABLE cannot.
+	if kind == Optimize && len(change.Targets) == 1 && s.tokens[1].is("TABLE") {
+		return "ALTER TABLE " + change.Targets[0].String() + " FORCE, " + clauses.String(), true
 	}
 
 	if kind == CreateIndex {

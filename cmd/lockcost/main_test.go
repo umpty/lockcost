@@ -28,27 +28,28 @@ func TestAnswersArguments(t *testing.T) {
 		stdout    string
 		stderr    string
 	}{
-		"no arguments":        {stdout: "Exit codes: 0"},
-		"help":                {arguments: []string{checks, "--help"}, stdout: factsOption},
-		"version":             {arguments: []string{"--version"}, stdout: "lockcost "},
-		"questions":           {arguments: []string{"questions"}, stdout: "SELECT JSON_OBJECT('end', 1);"},
-		"unknown command":     {arguments: []string{"chekc"}, code: 2, stderr: "did you mean check"},
-		"no such command":     {arguments: []string{"zzzzzz"}, code: 2, stderr: `unknown command "zzzzzz"`},
-		"unknown option":      {arguments: []string{checks, "--what"}, code: 2, stderr: "usage: lockcost check"},
-		"two migrations":      {arguments: []string{checks, "a", "b"}, code: 2, stderr: "usage: lockcost check"},
-		"no server":           {arguments: []string{checks, migration}, code: 2, stderr: "name the server of production"},
-		"input twice":         {arguments: []string{checks, serverOption, mysqlImage, schemaOption, "-", "-"}, code: 2, stderr: "only one of the inputs"},
-		"color":               {arguments: []string{checks, serverOption, mysqlImage, "--color", "blue", migration}, code: 2, stderr: "--color takes"},
-		"limit":               {arguments: []string{checks, serverOption, mysqlImage, "--limit", "-1s", migration}, code: 2, stderr: "--limit cannot"},
-		"no such migration":   {arguments: []string{checks, serverOption, mysqlImage, migration + "x"}, code: 3, stderr: gone},
-		"no such schema":      {arguments: []string{checks, serverOption, mysqlImage, schemaOption, migration + "x", migration}, code: 3, stderr: gone},
-		"no such facts":       {arguments: []string{checks, factsOption, migration + "x", migration}, code: 3, stderr: gone},
-		"facts are something": {arguments: []string{checks, factsOption, migration, migration}, code: 3, stderr: "this is not the answer to the questions"},
-		"aurora":              {arguments: []string{checks, factsOption, aurora, migration}, code: 3, stderr: "this is Aurora"},
-		"galera":              {arguments: []string{checks, factsOption, galera, migration}, code: 3, stderr: "Galera"},
-		"no address":          {arguments: []string{checks, serverOption, "production", migration}, code: 2, stderr: "mysql://user@host:port"},
-		"password":            {arguments: []string{checks, serverOption, "mysql://root:secret@127.0.0.1:1", migration}, code: 2, stderr: "LOCKCOST_PASSWORD"},
-		"nobody answers":      {arguments: []string{checks, serverOption, "mysql://root@127.0.0.1:1", migration}, code: 3, stderr: "connect to 127.0.0.1:1"},
+		"no arguments":            {stdout: "Exit codes: 0"},
+		"help":                    {arguments: []string{checks, "--help"}, stdout: factsOption},
+		"version":                 {arguments: []string{"--version"}, stdout: "lockcost "},
+		"questions":               {arguments: []string{"questions"}, stdout: "SELECT JSON_OBJECT('end', 1);"},
+		"unknown command":         {arguments: []string{"chick"}, code: 2, stderr: "did you mean check"},
+		"no such command":         {arguments: []string{"zzzzzz"}, code: 2, stderr: `unknown command "zzzzzz"`},
+		"unknown option":          {arguments: []string{checks, "--what"}, code: 2, stderr: "usage: lockcost check"},
+		"two migrations":          {arguments: []string{checks, "a", "b"}, code: 2, stderr: "usage: lockcost check"},
+		"no server":               {arguments: []string{checks, migration}, code: 2, stderr: "name the server of production"},
+		"input twice":             {arguments: []string{checks, serverOption, mysqlImage, schemaOption, "-", "-"}, code: 2, stderr: "only one of the inputs"},
+		"color":                   {arguments: []string{checks, serverOption, mysqlImage, "--color", "blue", migration}, code: 2, stderr: "--color takes"},
+		"limit":                   {arguments: []string{checks, serverOption, mysqlImage, "--limit", "-1s", migration}, code: 2, stderr: "--limit cannot"},
+		"no such migration":       {arguments: []string{checks, serverOption, mysqlImage, migration + "x"}, code: 3, stderr: gone},
+		"no such schema":          {arguments: []string{checks, serverOption, mysqlImage, schemaOption, migration + "x", migration}, code: 3, stderr: gone},
+		"no such facts":           {arguments: []string{checks, factsOption, migration + "x", migration}, code: 3, stderr: gone},
+		"facts are something":     {arguments: []string{checks, factsOption, migration, migration}, code: 3, stderr: "this is not the answer to the questions"},
+		"aurora":                  {arguments: []string{checks, factsOption, aurora, migration}, code: 3, stderr: "this is Aurora"},
+		"galera":                  {arguments: []string{checks, factsOption, galera, migration}, code: 3, stderr: "Galera"},
+		"no address":              {arguments: []string{checks, serverOption, "production", migration}, code: 2, stderr: "mysql://user@host:port"},
+		"password":                {arguments: []string{checks, serverOption, "mysql://root:secret@127.0.0.1:1", migration}, code: 2, stderr: "LOCKCOST_PASSWORD"},
+		"nobody answers with TLS": {arguments: []string{checks, serverOption, "mysqls://root@127.0.0.1:1", migration}, code: 3, stderr: "connect to 127.0.0.1:1"},
+		"nobody answers":          {arguments: []string{checks, serverOption, "mysql://root@127.0.0.1:1", migration}, code: 3, stderr: "connect to 127.0.0.1:1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -72,6 +73,26 @@ func TestNeedsDockerForAnImage(t *testing.T) {
 
 	_, problems, code := program(t, []string{"PATH=" + t.TempDir()}, checks, serverOption, mysqlImage, migration)
 	if code != 3 || !strings.Contains(problems, "docker is needed") {
+		t.Errorf("exit %d: %s", code, problems)
+	}
+}
+
+func TestNeverGuessesAnAddress(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == windows {
+		t.Skip("the stand-in for docker is a shell script")
+	}
+
+	directory := t.TempDir()
+	migration := save(t, directory, "migration.sql", "DROP TABLE t;\n")
+
+	// A Docker that starts the container and does not say on which port it is.
+	script := "#!/bin/sh\ncase $1 in\ninspect) echo false ;;\nlogs) echo the last words ;;\nesac\n"
+	check(t, os.WriteFile(filepath.Join(directory, "docker"), []byte(script), 0o700)) //nolint:gosec // it has to run
+
+	_, problems, code := program(t, []string{"PATH=" + directory}, checks, serverOption, mysqlImage, migration)
+	if code != 3 || !strings.HasSuffix(problems, "the scratch server did not start: the last words\n") {
 		t.Errorf("exit %d: %s", code, problems)
 	}
 }

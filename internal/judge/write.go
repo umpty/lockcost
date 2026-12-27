@@ -22,15 +22,9 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 		before: map[sqltext.Name]*lab.Shape{}, after: map[sqltext.Name]*lab.Shape{},
 	}
 
-	all, err := j.lab.Tables(ctx)
+	err := j.mentioned(ctx, answer.Statement, about)
 	if err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
-	}
-
-	for _, name := range all {
-		if answer.Statement.Mentions(name.Table) {
-			about.targets = append(about.targets, name)
-		}
+		return err
 	}
 
 	err = j.shapes(ctx, about.targets, about.before)
@@ -53,6 +47,33 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change sqltext.Change
 	}
 
 	j.spread(answer, about, reach)
+
+	return nil
+}
+
+// mentioned takes every table that the statement names as a target.
+func (j *Judge) mentioned(ctx context.Context, statement sqltext.Statement, about *subject) error {
+	all, err := j.lab.Tables(ctx)
+	if err != nil {
+		return err //nolint:wrapcheck // the lab says what it did
+	}
+
+	for _, name := range all {
+		if !statement.Mentions(name.Table) {
+			continue
+		}
+
+		found, err := j.lab.Find(ctx, name)
+		if err == nil {
+			err = j.stored(found)
+		}
+
+		if err != nil {
+			return fmt.Errorf("%s: %w", name.Table, err)
+		}
+
+		about.targets = append(about.targets, name)
+	}
 
 	return nil
 }

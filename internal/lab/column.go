@@ -297,8 +297,3 @@ func (c *column) holdsMore(after *column) bool {
 
 	return c.kind == kindEnum && after.kind == kindEnum && len(after.choices()) < len(c.choices())
 }
-
-// Rows says how many rows a table of this many bytes has.
-func Rows(bytes, rowBytes int64) int64 {
-	return max(fewestRows, bytes/max(rowBytes, 1))
-}
