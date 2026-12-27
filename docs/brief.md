@@ -65,7 +65,7 @@ One command installs and updates it, with the umpty installer or Homebrew. Nothi
 
 ## Deviations
 
-- **Less coverage where Docker has no Linux containers.** Most of the program only works next to a server. The workers with macOS and Windows skip those tests, and their floor is 45 percent. On Linux in CI they cannot be skipped, and the floor is 90.
+- **Less coverage where Docker has no Linux containers.** Most of the program only works next to a server. The workers with macOS and Windows skip those tests, and their floor is 35 percent. On Linux in CI they cannot be skipped, and the floor is 90.
 
 ## Done
 
