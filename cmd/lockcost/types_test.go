@@ -56,6 +56,8 @@ func TestKnowsAllTypes(t *testing.T) {
 		{"DROP VIEW listed", moment, ""},
 		{"DELETE FROM log.entries WHERE id = 3", moment, "finds one row by a unique key"},
 		{"DELETE FROM log.entries WHERE at = NOW()", unjudged, "put EXPLAIN in front of it"},
+		{"DELETE FROM log.entries WHERE at < '2030-01-01'", unjudged, "put EXPLAIN in front of it"},
+		{"DELETE FROM log.entries", waits, "reads every row of entries"},
 		{"DELETE FROM log.entries WHERE words = 'x'", waits, "reads every row of entries"},
 		{"ALTER TABLE `odd ``name` ADD COLUMN x INT", moment, "a table can refuse INSTANT"},
 		{"ALTER TABLE picky ADD INDEX by_v (v)", online, ""},
