@@ -141,7 +141,7 @@ func (s *Server) start(ctx context.Context, options *Options) (*url.URL, error) 
 		return nil, ErrDocker
 	}
 
-	if err := sweep(ctx); err != nil {
+	if err := sweep(ctx, options); err != nil {
 		return nil, err
 	}
 
@@ -228,14 +228,17 @@ func fetch(ctx context.Context, options *Options) error {
 }
 
 // sweep removes what a run left behind that was killed. Its container ended by itself.
-func sweep(ctx context.Context) error {
+func sweep(ctx context.Context, options *Options) error {
 	left, err := output(docker(ctx, "ps", "--all", "--quiet", "--filter", "label="+label, "--filter", "status=exited"))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrStart, err)
 	}
 
 	for container := range strings.FieldsSeq(left) {
-		_, _ = output(docker(ctx, "rm", "--volumes", container)) //nolint:errcheck // another run may have removed it first
+		// It stands in nobody's way, so this run goes on. But it takes space, and has to be known.
+		if _, err := output(docker(ctx, "rm", "--force", "--volumes", container)); err != nil && !strings.Contains(err.Error(), "No such container") {
+			options.Progress("cannot remove the container " + container + " of a run that was killed: " + err.Error())
+		}
 	}
 
 	return nil

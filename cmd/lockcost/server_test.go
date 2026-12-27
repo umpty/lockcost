@@ -177,9 +177,17 @@ func nothingLeft(t *testing.T) {
 	turn.Lock()
 	defer turn.Unlock()
 
-	if left := docker(t, "ps", "--all", "--quiet", "--filter", "label=org.umpty.lockcost"); left != "" {
-		t.Errorf("containers are left: %s", left)
+	left := ""
+
+	// Docker can list a container for a moment while it takes it away.
+	for started := time.Now(); time.Since(started) < 10*time.Second; time.Sleep(200 * time.Millisecond) {
+		left = docker(t, "ps", "--all", "--format", "{{.ID}} {{.Names}} {{.Status}}", "--filter", "label=org.umpty.lockcost")
+		if left == "" {
+			return
+		}
 	}
+
+	t.Errorf("containers are left: %s", left)
 }
 
 func TestFollowsTheSettingsOfProduction(t *testing.T) {
