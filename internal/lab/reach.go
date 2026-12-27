@@ -118,25 +118,17 @@ func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (flo
 		skips = l.Dialect.Version >= skipsMariaDB
 	}
 
-	if skips {
-		session, err := l.session(ctx, l.Schema)
-		if err != nil {
-			return 0, err
-		}
-
-		defer session.Close() //nolint:errcheck // the session has nothing left to lose
-
-		var free float64
-
-		err = session.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM "+table.String()+" FOR UPDATE SKIP LOCKED) free").Scan(&free)
-		if err != nil {
-			return 0, fmt.Errorf("look at the locks of %s: %w", table, err)
-		}
-
-		return (total - free) / total, nil
+	indexes, err := l.strings(ctx, `SELECT DISTINCT index_name FROM information_schema.statistics
+		WHERE table_schema = ? AND table_name = ? AND index_type = 'BTREE' ORDER BY index_name`, table.Schema, table.Table)
+	if err != nil {
+		return 0, err
 	}
 
-	err := l.pool.QueryRowContext(ctx, "SELECT COALESCE(MAX(trx_rows_locked), 0) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?", l.movers).
+	if skips {
+		return l.mostLocked(ctx, table, indexes, total)
+	}
+
+	err = l.pool.QueryRowContext(ctx, "SELECT COALESCE(MAX(trx_rows_locked), 0) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?", l.movers).
 		Scan(&held)
 	if err != nil {
 		return 0, fmt.Errorf("look at the locks of %s: %w", table, err)
@@ -144,7 +136,7 @@ func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (flo
 
 	// These versions only count the locks of all tables together.
 	if several {
-		free, err := l.untouched(ctx, table)
+		free, err := l.untouched(ctx, table, indexes)
 		if err != nil || free {
 			return 0, err
 		}
@@ -153,8 +145,45 @@ func (l *Lab) locked(ctx context.Context, table sqltext.Name, several bool) (flo
 	return min(1, held/total), nil
 }
 
+// scans are the ways to go through a table. A statement that reads one index locks nothing in the others.
+func scans(table sqltext.Name, indexes []string) []string {
+	ways := make([]string, 0, len(indexes)+1)
+	ways = append(ways, table.String())
+
+	for _, index := range indexes {
+		ways = append(ways, table.String()+" FORCE INDEX ("+sqltext.Quote(index)+")")
+	}
+
+	return ways
+}
+
+// mostLocked returns the largest part of the rows that is locked in one of the indexes.
+func (l *Lab) mostLocked(ctx context.Context, table sqltext.Name, indexes []string, total float64) (float64, error) {
+	session, err := l.session(ctx, l.Schema)
+	if err != nil {
+		return 0, err
+	}
+
+	defer session.Close() //nolint:errcheck // the session has nothing left to lose
+
+	most := 0.0
+
+	for _, scan := range scans(table, indexes) {
+		var free float64
+
+		err := session.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM "+scan+" FOR UPDATE SKIP LOCKED) free").Scan(&free)
+		if err != nil {
+			return 0, fmt.Errorf("look at the locks of %s: %w", table, err)
+		}
+
+		most = max(most, (total-free)/total)
+	}
+
+	return most, nil
+}
+
 // untouched reports whether another session can lock every row.
-func (l *Lab) untouched(ctx context.Context, table sqltext.Name) (bool, error) {
+func (l *Lab) untouched(ctx context.Context, table sqltext.Name, indexes []string) (bool, error) {
 	session, err := l.session(ctx, l.Schema)
 	if err != nil {
 		return false, err
@@ -166,13 +195,15 @@ func (l *Lab) untouched(ctx context.Context, table sqltext.Name) (bool, error) {
 		return false, err
 	}
 
-	err = touch(ctx, session, "SELECT 1 FROM "+table.String()+" FOR UPDATE")
-	if said, ok := errors.AsType[*mysql.MySQLError](err); ok && said.Number == waitedLong {
-		return false, each(ctx, session, "ROLLBACK", "SET SESSION innodb_lock_wait_timeout = DEFAULT")
-	}
+	for _, scan := range scans(table, indexes) {
+		err = touch(ctx, session, "SELECT 1 FROM "+scan+" FOR UPDATE")
+		if said, ok := errors.AsType[*mysql.MySQLError](err); ok && said.Number == waitedLong {
+			return false, each(ctx, session, "ROLLBACK", "SET SESSION innodb_lock_wait_timeout = DEFAULT")
+		}
 
-	if err != nil {
-		return false, err
+		if err != nil {
+			return false, err
+		}
 	}
 
 	return true, each(ctx, session, "SET SESSION innodb_lock_wait_timeout = DEFAULT")

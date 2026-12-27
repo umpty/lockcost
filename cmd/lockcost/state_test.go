@@ -119,6 +119,7 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 		{"CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders", waits, "orders", "reads every row of orders"},
 		{"INSERT INTO archive SELECT * FROM orders", waits, "orders", ""},
 		{"REPLACE INTO archive SELECT * FROM orders", waits, "orders", ""},
+		{"INSERT INTO settings SELECT id, code FROM orders", waits, "orders", ""},
 		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, "orders", ""},
 		{swap + "ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},
 		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive", ""},
