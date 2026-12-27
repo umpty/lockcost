@@ -19,6 +19,33 @@ func (s Statement) OneLine() string {
 	return line
 }
 
+// Hide leaves the values that OneLine leaves out of a message about the statement. A server cuts long ones off.
+func (s Statement) Hide(message string) string {
+	const cut = 16
+
+	if s.Read().Kind != Write {
+		return message
+	}
+
+	for _, t := range s.tokens {
+		if t.kind != text || t.value == "" {
+			continue
+		}
+
+		message = strings.ReplaceAll(message, t.value, "...")
+
+		if len(t.value) <= cut {
+			continue
+		}
+
+		if at := strings.Index(message, t.value[:cut]); at >= 0 {
+			message = message[:at] + "..."
+		}
+	}
+
+	return message
+}
+
 // Runnable writes the statement on one line that does the same. It returns false when that cannot be done.
 func (s Statement) Runnable() (string, bool) {
 	return s.line()

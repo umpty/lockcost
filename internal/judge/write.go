@@ -100,7 +100,7 @@ func (j *Judge) reach(ctx context.Context, about *subject) (lab.Reach, error) {
 // spread tells which tables a write goes through as a whole.
 func (j *Judge) spread(answer *Answer, about *subject, reach lab.Reach) {
 	if reach.Refused != nil {
-		answer.Verdict, answer.Reason = Fails, reach.Refused.Error()
+		answer.Verdict, answer.Reason = Fails, answer.Statement.Hide(reach.Refused.Error())
 
 		return
 	}

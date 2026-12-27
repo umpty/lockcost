@@ -61,7 +61,7 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 
 	if err != nil {
 		answer.Verdict = Unjudged
-		answer.Reason = err.Error()
+		answer.Reason = statement.Hide(err.Error())
 	}
 
 	return answer, nil

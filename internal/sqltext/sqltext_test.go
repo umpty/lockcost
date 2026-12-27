@@ -334,6 +334,28 @@ func TestSeesTheDatabasesOfTheServer(t *testing.T) {
 	}
 }
 
+func TestHidesTheValuesOfRowsInMessages(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("private ", 20)
+	write := split(t, "UPDATE a SET b = 'hunter2', c = '"+long+"', d = ''", mysql())[0]
+
+	for message, want := range map[string]string{
+		"Incorrect integer value: 'hunter2' for column 'b'": "Incorrect integer value: '...' for column 'b'",
+		"Incorrect value: '" + long[:64] + "' for column":   "Incorrect value: '...",
+		"Unknown column 'x'": "Unknown column 'x'",
+	} {
+		if got := write.Hide(message); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+
+	change := split(t, "ALTER TABLE a ADD b INT DEFAULT 'x'", mysql())[0]
+	if got := change.Hide("Invalid default value 'x'"); got != "Invalid default value 'x'" {
+		t.Errorf("a definition: %q", got)
+	}
+}
+
 func TestMatchesTheNameOfAFile(t *testing.T) {
 	t.Parallel()
 

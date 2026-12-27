@@ -15,7 +15,6 @@ import (
 	"github.com/umpty/lockcost/internal/judge"
 	"github.com/umpty/lockcost/internal/lab"
 	"github.com/umpty/lockcost/internal/report"
-	"github.com/umpty/lockcost/internal/source"
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
@@ -57,7 +56,31 @@ func checkCommand() *cobra.Command {
 		Long: `Runs a migration on a scratch server and tells what each statement locks, and for how long.
 
 The scratch server is a container that lockcost starts and removes, or an empty server of yours:
---server mysql://user@host:port with the password in LOCKCOST_PASSWORD. Nothing is sent to production.`,
+--server mysql://user@host:port with the password in LOCKCOST_PASSWORD. Nothing is sent to production.
+
+--json writes one document:
+  lockcost          the version of this format, 1
+  server            name and version of the scratch server
+  production        version, and oldest_transaction_seconds when it was asked. null without --facts
+  findings          how many statements lock for longer than the limit, or fail
+  not_judged        how many got no answer
+  limit_seconds     the limit
+  statements        one for each statement:
+    line, sql       where it is, and what it is without the values of rows
+    verdict         free, moment, online, writes wait, reads and writes wait, fails or not judged
+    finding         whether it counts for exit code 1
+    stopped         the tables that others wait for
+    algorithm, lock what the server uses, empty when it has no word for it
+    rewrites        whether the table is written anew
+    why             what the server said about a better way
+    waits           the tables whose open transactions it waits for. writes_only: only those that wrote
+    seconds         low and high in production, null when not known
+    unmeasured      why it is not known
+    measured        rows, bytes and seconds of each run on the scratch server
+    disk_bytes      free space it needs, 0 when not known
+    reason          why it fails or was not judged
+    notes           code, text, and sql that finds out more
+    guard           the statement in a form that the server refuses when it cannot do it this way`,
 		Args: usage(cobra.MaximumNArgs(1)),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			migration := "-"
@@ -244,16 +267,14 @@ func (s *settings) judge(ctx context.Context, server *lab.Server, known *facts.F
 		name, hidden = known.Schema, known.Hidden()
 	}
 
-	statements, unread, err := source.Read(given.migration, server.Dialect)
+	statements, err := sqltext.Split(given.migration, server.Dialect)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // it says which line
+		return nil, fmt.Errorf("read the migration: %w", err)
 	}
 
-	if len(statements) == 0 && len(unread) == 0 {
+	if len(statements) == 0 {
 		return nil, errNoMigrate
 	}
-
-	found.Unread = unread
 
 	laboratory, err := lab.Prepare(ctx, server, name, hidden)
 	if err != nil {
