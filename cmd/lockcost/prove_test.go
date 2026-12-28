@@ -616,7 +616,9 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("DIFFERS: %s", report)
 		}
 	case "reads and writes wait":
-		if len(reads) == 0 {
+		// An answer that says that reads may wait and that this was not seen agrees with whatever they did.
+		said := slices.ContainsFunc(answer.Notes, func(n noted) bool { return strings.HasPrefix(n.Text, "reads may wait too") })
+		if len(reads) == 0 && !said {
 			t.Errorf("DIFFERS: %s", report)
 		}
 	default:

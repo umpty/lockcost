@@ -70,7 +70,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, PROCESS, REFERENCES, INDEX, 
 GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO lockcost;
 ```
 
-The second line is for MySQL 8 and later. MariaDB and MySQL 5.7 do not know it.
+The second line is for MySQL 8 and later. MariaDB and MySQL 5.7 do not know it. On MySQL 8.4, 9.7 and 26.10 each of the two was tried alone: `SUPER` is needed for triggers on a server with a binary log, and `SYSTEM_VARIABLES_ADMIN` for the settings. `SESSION_VARIABLES_ADMIN` does for the session settings, not for the size of the buffer.
 
 ### In a script
 

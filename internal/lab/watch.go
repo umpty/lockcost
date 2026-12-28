@@ -36,6 +36,8 @@ type Run struct {
 	// Operations and Bytes are what the server read and wrote on its disk.
 	Operations int64
 	Bytes      int64
+	// Held are the tables of which rows the statement kept locked, as the server told while it ran.
+	Held []sqltext.Name
 	// Grown is how much larger the table is on disk.
 	Grown int64
 	// Refused is the error of the server when it did not take the statement.
@@ -69,9 +71,16 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run := Run{}
 	started := time.Now()
 
+	holding := &rowLocks{stop: func() {}}
+	if len(watched) > 0 {
+		holding = l.holdsRows(ctx)
+	}
+
 	copied, refused := l.carry(ctx, read)
 
 	ended := time.Now()
+
+	run.Held = holding.end()
 
 	beats.end()
 

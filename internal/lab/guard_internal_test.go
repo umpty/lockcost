@@ -271,3 +271,30 @@ func hold(t *testing.T, db *sql.DB) *sql.Conn {
 
 	return holder
 }
+
+// The server tells which tables a statement holds rows of while it runs, and a table that it only reads is not among them.
+func TestSeesWhichRowsAStatementHolds(t *testing.T) {
+	t.Parallel()
+
+	_, address := serve(t)
+	laboratory, _ := begin(t, address)
+
+	if err := laboratory.Load(t.Context(), "CREATE TABLE held (id INT PRIMARY KEY, n INT);\nCREATE TABLE other (id INT PRIMARY KEY);\nINSERT INTO held VALUES (1, 0), (2, 0);\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	watched := []sqltext.Name{{Schema: scratch, Table: "held"}, {Schema: scratch, Table: "other"}}
+
+	if _, err := laboratory.Run(t.Context(), "INSERT INTO held VALUES (1, 0), (2, 0)", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := laboratory.Run(t.Context(), "UPDATE held SET n = SLEEP(0.4)", watched)
+	if err != nil || run.Refused != nil {
+		t.Fatalf("%v, %v", err, run.Refused)
+	}
+
+	if len(run.Held) != 1 || run.Held[0].Table != "held" {
+		t.Errorf("held %v", run.Held)
+	}
+}

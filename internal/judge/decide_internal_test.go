@@ -83,6 +83,11 @@ func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
 			if answer.Verdict != test.want || !slices.Equal(answer.Stopped, test.stopped) {
 				t.Errorf("%s on %q, want %s on %q", answer.Verdict, answer.Stopped, test.want, test.stopped)
 			}
+
+			told := slices.ContainsFunc(answer.Notes, func(n Note) bool { return strings.HasPrefix(n.Text, "reads may wait too") })
+			if want := name == "no word and it grows"; told != want {
+				t.Errorf("a note that reads may wait: %t", told)
+			}
 		})
 	}
 }
@@ -255,5 +260,23 @@ func TestDoesNotUseOldStatistics(t *testing.T) {
 
 	if small, _ := judging(known).small([]sqltext.Name{name}); small {
 		t.Error("a table with old statistics counts as small")
+	}
+}
+
+func TestNamesTheTablesOfWhichRowsWereHeld(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	parent := sqltext.Name{Table: "parent"}
+	seen := took(200*ms, 800*ms, 0, 790*ms)
+	seen.runs[1].Held = []sqltext.Name{parent, {Table: "elsewhere"}}
+
+	about := &subject{targets: []sqltext.Name{{Table: orders}}, around: []sqltext.Name{parent}}
+	answer := &Answer{Statement: one(t, addColumn)}
+	judging(nil).decide(answer, about, &word{clauses: sqltext.Clauses{Algorithm: byCopy, Lock: shared}, known: true}, seen)
+
+	if want := []string{orders, "parent"}; !slices.Equal(answer.Stopped, want) {
+		t.Errorf("stopped %q, want %q", answer.Stopped, want)
 	}
 }
