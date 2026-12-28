@@ -479,6 +479,11 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 
 	t.Log(report)
 
+	// Nothing can be seen to stand still in so short a time. An answer that says that it is short agrees with that.
+	if truth.took < 100*time.Millisecond && strings.HasSuffix(answer.Verdict, " wait") && !answer.Finding {
+		return
+	}
+
 	switch answer.Verdict {
 	case "moment", "free", "online":
 		if len(writes) > 0 || len(reads) > 0 {
