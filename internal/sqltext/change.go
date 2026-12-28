@@ -173,17 +173,15 @@ func (r *cursor) other() Change {
 	case r.take("UPDATE", "DELETE"):
 		return Change{Kind: Write}
 	case r.take("WITH"):
-		if r.has("UPDATE", "DELETE") {
-			return Change{Kind: Write}
-		}
-
-		return Change{Kind: Read}
+		return r.with()
 	case r.take("USE"):
 		return Change{Kind: Use, Targets: r.names(1)}
 	case r.take("SET"):
 		return r.set()
-	case r.take("START", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"):
+	case r.transaction():
 		return Change{Kind: Transaction}
+	case r.lockCall():
+		return Change{Kind: Read}
 	case r.take("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
 		return r.reads()
 	default:
@@ -191,9 +189,30 @@ func (r *cursor) other() Change {
 	}
 }
 
+// with is a query that names its parts first, or a change of rows that does.
+func (r *cursor) with() Change {
+	if r.has("UPDATE", "DELETE") {
+		return Change{Kind: Write}
+	}
+
+	return Change{Kind: Read}
+}
+
+// lockCall is the call of a lock of the session, which waits for no table.
+func (r *cursor) lockCall() bool {
+	return r.peek(0).is("DO") && r.peek(1).is("GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS")
+}
+
+// transaction recognizes the statements that begin or end one. MariaDB has BEGIN NOT ATOMIC for a block of statements, and
+// START also starts a replica.
+func (r *cursor) transaction() bool {
+	return r.peek(0).is("BEGIN") && !r.peek(1).is("NOT") || r.peek(0).is("START") && r.peek(1).is("TRANSACTION") ||
+		r.peek(0).is("COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE")
+}
+
 // reads refuses a query that locks rows or writes a file.
 func (r *cursor) reads() Change {
-	if r.has("INTO", "FOR", "LOCK", "ANALYZE", "SLEEP", "GET_LOCK") {
+	if r.has("INTO", "FOR", "LOCK", "ANALYZE", "SLEEP") {
 		return Change{Kind: Unknown}
 	}
 
@@ -525,35 +544,6 @@ func (s Statement) Qualifies(schema string) bool {
 	}
 
 	return false
-}
-
-// Makes returns the names of the tables and views that are there after the statement and were not before.
-func (s Statement) Makes() []Name {
-	change := s.Read()
-	made := make([]Name, 0, len(change.Renames)+1)
-
-	for _, rename := range change.Renames {
-		made = append(made, rename.To)
-	}
-
-	if change.Kind == CreateTable || change.Kind == CreateView {
-		return append(made, change.Targets...)
-	}
-
-	reader := cursor{tokens: s.tokens}
-	if !reader.take("CREATE") {
-		return made
-	}
-
-	reader.takeAll("OR", "REPLACE")
-
-	if reader.take("TABLE", "SEQUENCE") {
-		reader.ifExists()
-
-		return append(made, reader.names(1)...)
-	}
-
-	return made
 }
 
 // definer is how many tokens CREATE DEFINER = a @ b PROCEDURE has at most.

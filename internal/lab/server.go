@@ -301,6 +301,9 @@ func (s *Server) connect(ctx context.Context, address *url.URL) error {
 	config.Passwd, _ = address.User.Password()
 	config.InterpolateParams = true
 	config.Logger = log.New(io.Discard, "", 0)
+	// Some sessions have nothing to do for long, and one of them holds the claim. And while some of them hold tables on
+	// purpose, a change that somebody else asks for makes every later look at those tables wait behind it. That ends.
+	config.Params = map[string]string{"wait_timeout": "86400", "lock_wait_timeout": "30"}
 
 	if address.Scheme == "mysqls" {
 		config.TLSConfig = "true"
@@ -349,6 +352,10 @@ func (s *Server) accept(ctx context.Context) error {
 		return fmt.Errorf("%s: %w", s.Version, ErrOld)
 	}
 
+	if err := s.claim(ctx); err != nil {
+		return err
+	}
+
 	if err := s.alone(ctx); err != nil {
 		return err
 	}
@@ -358,7 +365,7 @@ func (s *Server) accept(ctx context.Context) error {
 		return ErrWatch
 	}
 
-	if err := s.claim(ctx); err != nil {
+	if err := s.settle(ctx); err != nil {
 		return err
 	}
 

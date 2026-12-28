@@ -148,6 +148,42 @@ func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight,
 	}
 
 	answer.Verdict, answer.Stopped = verdict, used
+	if verdict == WritesWait || verdict == AllWait {
+		j.together(answer, about)
+	}
+}
+
+// together adds the tables in use that stand still because a change of theirs needs one that does.
+func (j *Judge) together(answer *Answer, about *subject) {
+	var deletes []string
+
+	// Only what the statement changes is locked. The others wait for that, and nobody waits for them.
+	first := slices.DeleteFunc(slices.Clone(about.targets), func(n sqltext.Name) bool { return !slices.Contains(answer.Stopped, n.Table) })
+
+	for _, name := range first {
+		writers, parents := j.graph.held(j.lab.Same(name))
+
+		for _, other := range about.all() {
+			same := j.lab.Same(other)
+			if !j.isLive(other) || !slices.Contains(writers, same) && !slices.Contains(parents, same) {
+				continue
+			}
+
+			answer.Stopped = add(answer.Stopped, other.Table)
+
+			if !slices.Contains(writers, same) && !slices.Contains(about.targets, other) {
+				deletes = add(deletes, other.Table)
+			}
+		}
+	}
+
+	slices.Sort(deletes)
+
+	if len(deletes) > 0 {
+		answer.Notes = append(answer.Notes, Note{
+			Code: "parents", Text: "of " + strings.Join(deletes, " and ") + " only deletes and changes of the key stand still, because rows here change with them",
+		})
+	}
 }
 
 // inUse leaves out the tables that nobody else knows yet.

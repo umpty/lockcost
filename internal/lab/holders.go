@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/umpty/lockcost/internal/sqltext"
@@ -73,7 +74,7 @@ func (l *Lab) outlast(ctx context.Context, read sqltext.Statement, holders []hol
 	for moved := time.Now(); ; {
 		select {
 		case refused := <-done:
-			return waits, refused, holders, ctx.Err()
+			return waits, refused, holders, errors.Join(ctx.Err(), l.seal(ctx))
 		case <-time.After(poll):
 		}
 
@@ -87,7 +88,7 @@ func (l *Lab) outlast(ctx context.Context, read sqltext.Statement, holders []hol
 		if err != nil {
 			l.interrupt(ctx, done)
 
-			return waits, nil, holders, err
+			return waits, nil, holders, errors.Join(err, l.seal(context.WithoutCancel(ctx)))
 		}
 
 		if len(released) > 0 {
@@ -174,13 +175,19 @@ func (l *Lab) open(ctx context.Context, table sqltext.Name, use Use) (holder, er
 	opened := holder{table: table, session: session}
 
 	steps := []string{"START TRANSACTION", everything(table) + " LIMIT 1"}
+
 	if use == Writing {
-		steps = append(steps,
-			everything(table)+" LIMIT 1 FOR UPDATE", "DELETE FROM "+table.String()+" WHERE 1 = 0")
+		changes, err := l.changes(ctx, table)
+		if err != nil {
+			return holder{}, errors.Join(err, session.Close())
+		}
+
+		steps = append(append(steps, everything(table)+" LIMIT 1 FOR UPDATE"), changes...)
 	}
 
 	for _, step := range steps {
-		if err := touch(ctx, session, step); err != nil {
+		// A change that a trigger refuses is none that a program makes.
+		if err := touch(ctx, session, step); err != nil && (gone(err) || !strings.HasSuffix(step, " WHERE 1 = 0")) {
 			return holder{}, errors.Join(fmt.Errorf("open a transaction on %s: %w", table, err), session.Close())
 		}
 	}

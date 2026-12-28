@@ -57,11 +57,20 @@ func Misspelled(err error) bool {
 
 // Certain reports whether a write fails for its text and the tables, whatever rows there are.
 func Certain(err error) bool {
-	const unknownDatabase, unknownColumn, wrongCount, noTable, unknownTable = 1049, 1054, 1136, 1146, 1109
+	const unknownDatabase, unknownColumn, wrongCount, unknownTable = 1049, 1054, 1136, 1109
 
 	said, ok := errors.AsType[*mysql.MySQLError](err)
 
 	return ok && slices.Contains([]uint16{syntaxError, unknownDatabase, unknownColumn, wrongCount, noTable, unknownTable}, said.Number)
+}
+
+// Unheard reports whether the server does not know a function or a procedure, which production can have.
+func Unheard(err error) bool {
+	const noRoutine, noFunction = 1305, 1630
+
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && slices.Contains([]uint16{noRoutine, noFunction}, said.Number)
 }
 
 // Said returns the message of the server without its advice.

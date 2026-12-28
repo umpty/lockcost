@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+const (
+	insertsArchive  = "INSERT INTO archive SELECT * FROM orders" //nolint:unqueryvet // as people write it
+	insertsSettings = "INSERT INTO settings SELECT id, code FROM orders"
+)
+
 const family = `CREATE TABLE customers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, customer_id INT NOT NULL, total DECIMAL(10,2) NOT NULL, code VARCHAR(20) NOT NULL,
   ` + "`vat%`" + ` INT, created_at DATETIME, UNIQUE KEY by_code (code), KEY by_customer (customer_id),
@@ -166,10 +171,10 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 		{"CREATE TABLE copied5 AS SELECT 1 AS a", free, "", ""},
 		{"CREATE TABLE copied6 AS SELECT * FROM orders;\nALTER TABLE copied6 ADD COLUMN x INT", free, "", ""},
 		{"CREATE TABLE fresh7 LIKE orders;\nINSERT INTO fresh7 SELECT * FROM orders", waits, ordersTable, "reads every row of orders"},
-		{"INSERT INTO archive SELECT * FROM orders", waits, ordersTable, ""},
+		{insertsArchive, waits, ordersTable, ""},
 		{"INSERT INTO archive (customer_id, total, code) SELECT customer_id, total, code FROM archive", waits, archiveTable, ""},
 		{"REPLACE INTO archive SELECT * FROM orders", waits, ordersTable, ""},
-		{"INSERT INTO settings SELECT id, code FROM orders", waits, ordersTable, ""},
+		{insertsSettings, waits, ordersTable, ""},
 		{"DELETE FROM customers WHERE id = 1", unjudged, "", cascades},
 		{"UPDATE customers SET name = 'x' WHERE id = 1", moment, "", ""},
 		{"UPDATE settings SET value = 'x' WHERE id = 1", unjudged, "", cascades},
@@ -190,8 +195,8 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 	})
 
 	made.expectTogether(t, facts, []expected{
-		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, ""}, //nolint:unqueryvet // as people write it
-		{"ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "old", ""},
+		{swap + "ALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, "orders settings", ""}, //nolint:unqueryvet // as people write it
+		{"ALTER TABLE old MODIFY total DECIMAL(12,3) NOT NULL", waits, "customers old", "only deletes"},
 	})
 
 	made.expectTogether(t, facts, []expected{
@@ -207,8 +212,8 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 	})
 
 	made.expect(t, facts, []expected{
-		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive", ""},
-		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, ordersTable, "not known"},
+		{"RENAME TABLE orders TO x, archive TO orders, x TO archive;\nALTER TABLE archive MODIFY total DECIMAL(12,3) NOT NULL", waits, "archive customers", ""},
+		{"CREATE TABLE fresh LIKE orders;\nRENAME TABLE orders TO old, fresh TO orders;\nALTER TABLE orders MODIFY total DECIMAL(12,3) NOT NULL", waits, "orders settings", unknown},
 		{"USE nowhere;\nALTER TABLE orders ADD COLUMN x INT", unjudged, "", "line 1 did not work"},
 		{"CREATE OR REPLACE TABLE orders (id INT);\nALTER TABLE orders ADD COLUMN x INT", unjudged, "", "line 1 is also about orders"},
 	})
@@ -251,9 +256,9 @@ func TestHasTheStateAndTheSettingsOfProduction(t *testing.T) {
 	made.expect(t, once, []expected{{add, moment, "", ""}, {add + ";\nALTER TABLE orders ADD COLUMN y INT", moment, "", ""}})
 
 	// What a session can have it gets, and what it cannot have is refused.
-	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "old_alter_table", "value": "ON"}`), []expected{{add, waits, ordersTable, ""}})
+	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "old_alter_table", "value": "ON"}`), []expected{{add, waits, "customers orders settings", "only deletes"}})
 	made.expect(t, known(mysqlVersion, mysqlBuild, `{"variable": "tx_isolation", "value": "READ-COMMITTED"}`),
-		[]expected{{"INSERT INTO archive SELECT * FROM orders", online, "", ""}})
+		[]expected{{insertsArchive, online, "", ""}})
 
 	directory := t.TempDir()
 	facts := save(t, directory, "facts.json", known(mysqlVersion, mysqlBuild, `{"variable": "innodb_default_row_format", "value": "compact"}`))
@@ -273,6 +278,25 @@ func TestHasTheStateAndTheSettingsOfProduction(t *testing.T) {
 	}
 }
 
+// A bulk insert keeps the numbers of its table to itself until it is done, unless the server hands them out in turns.
+func TestWaitsForTheNumbersOfOneStatementAtATime(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	facts := known(mysqlVersion, mysqlBuild, `{"variable": "tx_isolation", "value": "READ-COMMITTED"}`)
+
+	for flag, archive := range map[string][2]string{"--innodb-autoinc-lock-mode=1": {waits, "archive"}, "--innodb-autoinc-lock-mode=2": {online, ""}} {
+		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
+
+			produce(t, mysqlImage, flag).expect(t, facts, []expected{
+				{insertsArchive, archive[0], archive[1], ""},
+				{insertsSettings, online, "", ""},
+			})
+		})
+	}
+}
+
 // Before 10.6 MariaDB only tells how many rows a statement locked in all tables together.
 func TestFindsLocksOnOlderServers(t *testing.T) {
 	t.Parallel()
@@ -281,7 +305,7 @@ func TestFindsLocksOnOlderServers(t *testing.T) {
 	made := produce(t, "mariadb:10.5.29", "--performance-schema=ON")
 	made.expectTogether(t, known("10.5.29-MariaDB", "mariadb.org binary distribution", `{"variable": "tx_isolation", "value": "REPEATABLE-READ"}`), []expected{
 		{"UPDATE orders SET total = 1", waits, ordersTable, ""},
-		{"INSERT INTO settings SELECT id, code FROM orders", waits, ordersTable, ""},
+		{insertsSettings, waits, ordersTable, ""},
 		{"CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders", waits, ordersTable, ""},
 		{"DELETE FROM orders WHERE code = 'x'", moment, "", "one row"},
 		{"DELETE FROM customers WHERE id = 1", unjudged, "", cascades},
@@ -325,7 +349,7 @@ func TestDoesNotWaitForItself(t *testing.T) {
 	})
 }
 
-// slowly starts the program and calls what somebody else does as soon as it made its databases.
+// slowly starts the program and calls what somebody else does while it carries out its first statement, which takes seconds.
 func (p *production) slowly(t *testing.T, during func(command *exec.Cmd)) (out string, code int) {
 	t.Helper()
 
@@ -347,9 +371,9 @@ func (p *production) slowly(t *testing.T, during func(command *exec.Cmd)) (out s
 	for started := time.Now(); time.Since(started) < time.Minute; time.Sleep(50 * time.Millisecond) {
 		var there int
 
-		check(t, p.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'arch'").Scan(&there))
+		check(t, p.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'ALTER TABLE orders MODIFY%'").Scan(&there))
 
-		if there == 1 {
+		if there > 0 {
 			break
 		}
 	}
@@ -402,7 +426,7 @@ func TestLeavesAloneWhatOthersMake(t *testing.T) {
 	out, code = made.slowly(t, func(*exec.Cmd) {
 		run("CREATE TABLE lockcost_scratch.work (id INT)", "INSERT INTO lockcost_scratch.work VALUES (1)")
 	})
-	if code != 3 || !strings.Contains(out, "somebody else uses this server") || !strings.Contains(out, "left alone: the database lockcost_scratch, because it holds lockcost_scratch.work") {
+	if code != 3 || !strings.Contains(out, "somebody else uses this server") || !strings.Contains(out, "left alone: the database lockcost_scratch, because it holds the table work") {
 		t.Errorf("exit %d: %s", code, out)
 	}
 
@@ -438,9 +462,9 @@ func TestRecognizesWhatAKilledRunLeft(t *testing.T) {
 	time.Sleep(time.Second)
 
 	problems, code := again()
-	advice := "DROP DATABASE IF EXISTS `lockcost_scratch`; DROP DATABASE IF EXISTS `lockcost`;"
+	advice := "DROP DATABASE `lockcost_scratch`; DROP DATABASE `lockcost`;"
 
-	if code != 3 || !strings.Contains(problems, "a lockcost that was killed left its databases here") || !strings.Contains(problems, advice) {
+	if code != 3 || !strings.Contains(problems, "an earlier lockcost left its databases here") || !strings.Contains(problems, advice) {
 		t.Fatalf("exit %d: %s", code, problems)
 	}
 
@@ -489,6 +513,30 @@ func TestRefusesAServerThatOthersNeed(t *testing.T) {
 
 	refused("limited", "at least one that this user may not see")
 	refused("root", "a scratch server has to be empty: secret")
+
+	// What it lacks is told before anything else, but a server that others follow is refused first.
+	var follower int
+
+	check(t, made.db.QueryRowContext(t.Context(), "SELECT id FROM information_schema.processlist WHERE command LIKE 'Binlog Dump%'").Scan(&follower))
+	made.run(t, fmt.Sprintf("KILL %d", follower))
+
+	// An empty database that the account may not see does not show anywhere, so the account has to see all.
+	made.run(t, "DROP TABLE secret.precious")
+	refused("limited", "It lacks SELECT, INSERT, UPDATE, DELETE, CREATE")
+
+	// The account of the README can do all that is needed.
+	made.run(t, "DROP DATABASE secret")
+
+	made.run(t, accountOfTheReadme(t)[:2]...)
+
+	// Another run is known by its claim before it made anything.
+	session, err := made.db.Conn(t.Context())
+	check(t, err)
+
+	_, err = session.ExecContext(t.Context(), "DO GET_LOCK('org.umpty.lockcost', 0)")
+	check(t, err)
+	refused("lockcost", "another lockcost is using this server")
+	check(t, session.Close())
 
 	if left := made.count(t, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name LIKE 'lockcost%'"); left != 0 {
 		t.Errorf("%d databases are left", left)

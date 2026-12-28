@@ -129,6 +129,100 @@ func (l *Lab) Routine(ctx context.Context, statement sqltext.Statement) error {
 	return l.move(ctx, "DROP "+word+" IF EXISTS "+l.Full(name).String())
 }
 
+// Body is what a trigger does when rows of a table change.
+type Body struct {
+	Table sqltext.Name
+	// Event is INSERT, UPDATE or DELETE.
+	Event string
+	Text  string
+}
+
+// Bodies returns those of all triggers.
+func (l *Lab) Bodies(ctx context.Context) ([]Body, error) {
+	rows, err := l.pool.QueryContext(ctx, "SELECT event_object_schema, event_object_table, event_manipulation, action_statement FROM information_schema.triggers")
+	if err != nil {
+		return nil, fmt.Errorf("read the triggers: %w", err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	var found []Body
+
+	for rows.Next() {
+		var read Body
+		if err := rows.Scan(&read.Table.Schema, &read.Table.Table, &read.Event, &read.Text); err != nil {
+			return nil, fmt.Errorf("read the triggers: %w", err)
+		}
+
+		if l.ownsSchema(read.Table.Schema) {
+			found = append(found, read)
+		}
+	}
+
+	return found, rows.Err() //nolint:wrapcheck // it cannot be about anything else
+}
+
+// Steps returns what the functions and procedures do. One that cannot be read is empty.
+func (l *Lab) Steps(ctx context.Context) ([]string, error) {
+	var found []string
+
+	for _, schema := range l.schemas {
+		bodies, err := l.strings(ctx, "SELECT COALESCE(routine_definition, '') FROM information_schema.routines WHERE routine_schema = ?", schema)
+		if err != nil {
+			return nil, err
+		}
+
+		found = append(found, bodies...)
+	}
+
+	return found, nil
+}
+
+// Key is a foreign key between two tables.
+type Key struct {
+	Child  sqltext.Name
+	Parent sqltext.Name
+	// Cascades says that rows of the child change with those of the parent.
+	Cascades bool
+}
+
+// Keys returns all foreign keys.
+func (l *Lab) Keys(ctx context.Context) ([]Key, error) {
+	rows, err := l.pool.QueryContext(ctx, `SELECT constraint_schema, table_name, unique_constraint_schema, referenced_table_name,
+		delete_rule IN ('CASCADE', 'SET NULL') OR update_rule IN ('CASCADE', 'SET NULL') FROM information_schema.referential_constraints`)
+	if err != nil {
+		return nil, fmt.Errorf("read the foreign keys: %w", err)
+	}
+
+	defer rows.Close() //nolint:errcheck // rows.Err tells what matters
+
+	var found []Key
+
+	for rows.Next() {
+		var read Key
+		if err := rows.Scan(&read.Child.Schema, &read.Child.Table, &read.Parent.Schema, &read.Parent.Table, &read.Cascades); err != nil {
+			return nil, fmt.Errorf("read the foreign keys: %w", err)
+		}
+
+		if l.ownsSchema(read.Child.Schema) {
+			found = append(found, read)
+		}
+	}
+
+	return found, rows.Err() //nolint:wrapcheck // it cannot be about anything else
+}
+
+// Explained asks how a query would be done, which tells when the server does not know a function in it.
+func (l *Lab) Explained(ctx context.Context, query string) (refused, err error) {
+	if _, err := l.permit(ctx, query); err != nil {
+		return nil, err
+	}
+
+	_, refused = l.indexed(ctx, query)
+
+	return refused, errors.Join(ctx.Err(), l.seal(ctx))
+}
+
 // Follows lists the tables in which the server changes rows by itself when rows of this one change.
 func (l *Lab) Follows(ctx context.Context, table sqltext.Name, updates, deletes bool) ([]sqltext.Name, error) {
 	return l.names(ctx, `SELECT DISTINCT constraint_schema, table_name FROM information_schema.referential_constraints
@@ -157,7 +251,7 @@ func (l *Lab) Try(ctx context.Context, statement string) (refused, err error) {
 	_, refused = l.mover.ExecContext(ctx, statement)
 
 	//nolint:wrapcheck // the caller reads the number of the error
-	return refused, errors.Join(ctx.Err(), each(context.WithoutCancel(ctx), l.mover, "ROLLBACK"))
+	return refused, errors.Join(ctx.Err(), each(context.WithoutCancel(ctx), l.mover, "ROLLBACK"), l.seal(context.WithoutCancel(ctx)))
 }
 
 // Copied is the table that stands for the one that CREATE TABLE ... SELECT makes.
@@ -166,9 +260,9 @@ func Copied() sqltext.Name { return sqltext.Name{Schema: helperSchema, Table: "c
 // Copy makes the stand-in with the columns of the query, while the tables have no rows.
 func (l *Lab) Copy(ctx context.Context, query string) error {
 	copied := Copied()
-	l.note(copied)
 
-	if err := each(ctx, l.admin, "DROP TABLE IF EXISTS "+copied.String()); err != nil {
+	err := l.own(ctx, copied.Table, func() error { return each(ctx, l.admin, "DROP TABLE IF EXISTS "+copied.String()) })
+	if err != nil {
 		return err
 	}
 

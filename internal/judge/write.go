@@ -47,9 +47,11 @@ func (j *Judge) write(ctx context.Context, answer *Answer, change *sqltext.Chang
 		return err
 	}
 
-	refused, err := j.lab.Try(ctx, work.text)
+	defer j.blur(work)
+
+	refused, err := j.tried(ctx, answer, work)
 	if err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
+		return err
 	}
 
 	if refused != nil {
@@ -108,7 +110,22 @@ func (j *Judge) reaches(ctx context.Context, statement sqltext.Statement, change
 		}
 	}
 
+	if err := j.doubtedBehind(work); err != nil {
+		return nil, err
+	}
+
 	return work, j.prepare(ctx, work)
+}
+
+// doubtedBehind refuses a write that changes a table through a trigger or a key, when an earlier statement about it was not carried out.
+func (j *Judge) doubtedBehind(work *writing) error {
+	for _, doubt := range j.doubts {
+		if at := slices.IndexFunc(work.reached, func(n sqltext.Name) bool { return doubt.Mentions(n.Table) }); at >= 0 {
+			return fmt.Errorf("%w: line %d is about %s, which this changes too, and was not carried out here", errBefore, doubt.Line, work.reached[at].Table)
+		}
+	}
+
+	return nil
 }
 
 func (j *Judge) prepare(ctx context.Context, work *writing) error {
@@ -204,20 +221,12 @@ func (j *Judge) pull(ctx context.Context, work *writing, body sqltext.Statement)
 
 // mentioned lists the tables that a statement names, also through views, and notes when it calls a function.
 func (j *Judge) mentioned(ctx context.Context, work *writing, statement sqltext.Statement) ([]sqltext.Name, error) {
-	tables, err := j.lab.Tables(ctx)
+	there, err := j.lookup(ctx)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
+		return nil, err
 	}
 
-	views, err := j.lab.Views(ctx)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
-	}
-
-	routines, err := j.lab.Routines(ctx)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
-	}
+	tables, views, routines := there.tables, there.views, there.routines
 
 	var found []sqltext.Name
 
@@ -226,7 +235,13 @@ func (j *Judge) mentioned(ctx context.Context, work *writing, statement sqltext.
 	for len(texts) > 0 {
 		text := texts[0]
 		texts = texts[1:]
-		work.calls = work.calls || slices.ContainsFunc(routines, text.Mentions)
+		called := text.Calls()
+		work.calls = work.calls || len(called) > 0 || slices.ContainsFunc(routines, text.Mentions)
+
+		// A procedure that production has and the schema does not can do anything.
+		if slices.ContainsFunc(called, func(name string) bool { return !containsFold(routines, name) }) {
+			j.blind = &statement
+		}
 
 		for _, name := range tables {
 			if text.Mentions(name.Table) && !slices.Contains(found, name) {
@@ -245,6 +260,31 @@ func (j *Judge) mentioned(ctx context.Context, work *writing, statement sqltext.
 	slices.SortFunc(found, func(a, b sqltext.Name) int { return strings.Compare(a.String(), b.String()) })
 
 	return found, nil
+}
+
+// present is what the server has: the tables, the views and the routines.
+type present struct {
+	tables   []sqltext.Name
+	views    map[sqltext.Name]string
+	routines []string
+}
+
+func (j *Judge) lookup(ctx context.Context) (found present, err error) {
+	if found.tables, err = j.lab.Tables(ctx); err != nil {
+		return found, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if found.views, err = j.lab.Views(ctx); err != nil {
+		return found, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	found.routines, err = j.lab.Routines(ctx)
+
+	return found, err //nolint:wrapcheck // the lab says what it did
+}
+
+func containsFold(names []string, name string) bool {
+	return slices.ContainsFunc(names, func(other string) bool { return strings.EqualFold(other, name) })
 }
 
 // unfold returns the queries of the views that a statement names, and takes them out so that each comes once.

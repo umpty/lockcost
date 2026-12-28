@@ -2,11 +2,13 @@ package lab
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -14,7 +16,8 @@ import (
 )
 
 // A server that somebody names can be the wrong one, and others can start to use it at any moment. So nothing on it
-// belongs to this run but what it made: each name is noted before it is made, and nothing else is ever dropped.
+// belongs to this run but what it made: each database is noted before it is made, everything in it is told from another
+// one with the same name, and nothing else is ever dropped.
 
 // What makes a run stop, because somebody else uses the server.
 var (
@@ -22,8 +25,9 @@ var (
 	ErrTaken   = errors.New("this database is there already, and lockcost did not make it")
 	ErrLeft    = errors.New("left alone")
 	ErrBusy    = errors.New("another lockcost is using this server")
-	ErrKilled  = errors.New("a lockcost that was killed left its databases here")
+	ErrKilled  = errors.New("an earlier lockcost left its databases here")
 	ErrAway    = errors.New("a table with this engine lives on another server, which lockcost never touches")
+	ErrRights  = errors.New("this account cannot do or see all that is needed")
 	ErrReplica = errors.New("other servers follow this one, or it is part of a cluster, so it is no scratch server")
 )
 
@@ -38,14 +42,20 @@ const (
 // owned holds what this run made on a server.
 type owned struct {
 	schemas []string
-	tables  map[sqltext.Name]bool
+	// made holds what tells each thing that this run made from another one with the same name.
+	made map[object]string
+	// pending tells the names in a statement that may still run.
+	pending func(string) bool
+	// sessions are the connection numbers of those that change something.
+	sessions []int64
 	// lower says that the server does not tell capitals in names apart.
 	lower bool
 	// instrument is whether the server watched its locks before this run did.
 	instrument string
 }
 
-func (o *owned) schema(name string) string {
+// fold is a name in the form in which two of them can be compared.
+func (o *owned) fold(name string) string {
 	if o.lower {
 		return strings.ToLower(name)
 	}
@@ -54,25 +64,10 @@ func (o *owned) schema(name string) string {
 }
 
 func (o *owned) name(name sqltext.Name) sqltext.Name {
-	return sqltext.Name{Schema: o.schema(name.Schema), Table: o.schema(name.Table)}
+	return sqltext.Name{Schema: o.fold(name.Schema), Table: o.fold(name.Table)}
 }
 
-func (o *owned) ownsSchema(name string) bool { return slices.Contains(o.schemas, o.schema(name)) }
-
-func (o *owned) owns(name sqltext.Name) bool {
-	return o.ownsSchema(name.Schema) && o.tables[o.name(name)]
-}
-
-// note remembers tables and views before they are made.
-func (o *owned) note(names ...sqltext.Name) {
-	if o.tables == nil {
-		o.tables = map[sqltext.Name]bool{}
-	}
-
-	for _, name := range names {
-		o.tables[o.name(name)] = true
-	}
-}
+func (o *owned) ownsSchema(name string) bool { return slices.Contains(o.schemas, o.fold(name)) }
 
 // alone refuses a server that holds anything, that others follow, or that another run is using.
 func (s *Server) alone(ctx context.Context) error {
@@ -89,7 +84,7 @@ func (s *Server) alone(ctx context.Context) error {
 	}
 
 	if slices.Contains(others, helperSchema) {
-		err = s.left(ctx)
+		err = s.left(ctx, others)
 	}
 
 	if err != nil {
@@ -104,7 +99,75 @@ func (s *Server) alone(ctx context.Context) error {
 		return nil
 	}
 
-	return errors.Join(s.unseen(ctx), s.unfollowed(ctx))
+	if err := errors.Join(s.unseen(ctx), s.unfollowed(ctx)); err != nil {
+		return err
+	}
+
+	return s.allowedTo(ctx)
+}
+
+// allowedTo names every right that is missing at once. Without them a database of somebody else could go unnoticed.
+func (s *Server) allowedTo(ctx context.Context) error {
+	grants, err := s.grants(ctx)
+	if err != nil {
+		return err
+	}
+
+	var variables []string
+	if !s.Dialect.MariaDB && s.Dialect.Version >= eight {
+		variables = []string{"SYSTEM_VARIABLES_ADMIN"}
+	}
+
+	if missing := lacking(grants, variables...); len(missing) > 0 {
+		return fmt.Errorf("%w. It lacks %s ON *.*", ErrRights, strings.Join(missing, ", "))
+	}
+
+	return nil
+}
+
+// grants tells what the account may do, also through a role that it has taken.
+func (s *Server) grants(ctx context.Context) ([]string, error) {
+	grants, err := s.strings(ctx, "SHOW GRANTS")
+	if err != nil || s.Dialect.MariaDB || s.Dialect.Version < eight {
+		return grants, err
+	}
+
+	roles, err := s.strings(ctx, "SELECT CURRENT_ROLE()")
+	if err != nil {
+		return nil, err
+	}
+
+	if role := strings.Join(roles, ""); role != "" && role != "NONE" {
+		return s.strings(ctx, "SHOW GRANTS FOR CURRENT_USER() USING "+role)
+	}
+
+	return grants, nil
+}
+
+// lacking returns which of the needed rights on everything are in none of these grants. SUPER is for triggers and routines
+// on a server that keeps a binary log, and MySQL 8 wants SYSTEM_VARIABLES_ADMIN for the settings that it makes.
+func lacking(grants []string, more ...string) []string {
+	var given []string
+
+	for _, grant := range grants {
+		if rights, _, everywhere := strings.Cut(strings.TrimPrefix(grant, "GRANT "), " ON *.* TO "); everywhere {
+			// Static rights are told with a space behind each comma, dynamic ones without.
+			for right := range strings.SplitSeq(rights, ",") {
+				given = append(given, strings.TrimSpace(right))
+			}
+		}
+	}
+
+	if slices.Contains(given, "ALL PRIVILEGES") {
+		return nil
+	}
+
+	needed := slices.Concat([]string{
+		"SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "PROCESS", "REFERENCES", "INDEX", "ALTER", "SHOW DATABASES", "EXECUTE",
+		"CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE", "ALTER ROUTINE", "EVENT", "TRIGGER", "SUPER",
+	}, more)
+
+	return slices.DeleteFunc(needed, func(right string) bool { return slices.Contains(given, right) })
 }
 
 // unseen refuses a server with databases that the user has no rights on. InnoDB lists the tables of all.
@@ -129,29 +192,27 @@ func (s *Server) schemata(ctx context.Context) ([]string, error) {
 		WHERE schema_name NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY schema_name`)
 }
 
-// left tells whether the database of lockcost belongs to a run that goes on or to one that was killed.
-func (s *Server) left(ctx context.Context) error {
+// left tells what an earlier run could not or did not want to remove. None is going on, because this one has the claim.
+func (s *Server) left(ctx context.Context, there []string) error {
 	made, err := s.strings(ctx, "SELECT name FROM "+notes+" ORDER BY name")
 	if err != nil {
 		// Without the notes it is a database of somebody else with the same name.
 		return nil //nolint:nilerr // it counts as any other database
 	}
 
-	free, err := s.strings(ctx, "SELECT IS_FREE_LOCK('"+claimLock+"')")
-	if err != nil {
-		return err
+	made = slices.DeleteFunc(made, func(schema string) bool { return !slices.Contains(there, schema) })
+
+	return fmt.Errorf("%w. Look whether anybody used them since, and then: %s", ErrKilled, drops(append(made, helperSchema)))
+}
+
+// drops is what removes these databases.
+func drops(schemas []string) string {
+	lines := make([]string, 0, len(schemas))
+	for _, schema := range schemas {
+		lines = append(lines, "DROP DATABASE "+sqltext.Quote(schema)+";")
 	}
 
-	if !slices.Equal(free, []string{"1"}) {
-		return ErrBusy
-	}
-
-	drops := make([]string, 0, len(made)+1)
-	for _, schema := range append(made, helperSchema) {
-		drops = append(drops, "DROP DATABASE IF EXISTS "+sqltext.Quote(schema)+";")
-	}
-
-	return fmt.Errorf("%w. Look whether anybody used them since, and then: %s", ErrKilled, strings.Join(drops, " "))
+	return strings.Join(lines, " ")
 }
 
 // unfollowed refuses a server whose changes go to others, where the same names can be in use.
@@ -190,29 +251,35 @@ func (s *Server) settings() string {
 	return "performance_schema.global_variables"
 }
 
-// claim makes the database that says that a run is going on. Making it is what only one can do.
+// claim takes the lock that says that a run is going on, before anything else. It is there for as long as its session,
+// also when the run is killed.
 func (s *Server) claim(ctx context.Context) error {
-	if _, err := s.pool.ExecContext(ctx, "CREATE DATABASE "+sqltext.Quote(helperSchema)); err != nil {
-		return taken(helperSchema, err)
-	}
-
-	s.schemas = append(s.schemas, helperSchema)
-	s.note(sqltext.Name{Schema: helperSchema, Table: "made"}, sqltext.Name{Schema: helperSchema, Table: "numbers"}, Copied())
-
 	session, err := s.pool.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("open a session: %w", err)
 	}
 
-	// The lock is there for as long as this session, also when the run is killed.
 	s.keeper = session
 
-	var got int
-	if err := session.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", claimLock).Scan(&got); err != nil || got != 1 {
+	var got sql.NullInt64
+	if err := session.QueryRowContext(ctx, "SELECT GET_LOCK(?, 2)", claimLock).Scan(&got); err != nil || got.Int64 != 1 {
 		return errors.Join(ErrBusy, err)
 	}
 
-	return each(ctx, session, "CREATE TABLE "+notes+" (name VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB")
+	return nil
+}
+
+// settle makes the database that tells the next run whose the others are.
+func (s *Server) settle(ctx context.Context) error {
+	if _, err := s.keeper.ExecContext(ctx, "CREATE DATABASE "+sqltext.Quote(helperSchema)); err != nil {
+		return taken(helperSchema, err)
+	}
+
+	s.schemas, s.made = append(s.schemas, helperSchema), map[object]string{}
+
+	return s.own(ctx, "made", func() error {
+		return each(ctx, s.keeper, "CREATE TABLE "+notes+" (name VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB")
+	})
 }
 
 // create makes a database that is not there yet. It is noted before it is made, so that it can be told whose it is.
@@ -240,7 +307,7 @@ func (s *Server) create(ctx context.Context, schema string) error {
 		return errors.Join(taken(schema, err), undo)
 	}
 
-	s.schemas = append(s.schemas, s.schema(schema))
+	s.schemas = append(s.schemas, s.fold(schema))
 
 	return nil
 }
@@ -302,28 +369,26 @@ func (s *Server) allowed(ctx context.Context, statement sqltext.Statement) error
 	return nil
 }
 
-// foreign returns the tables and views in the databases of this run that it did not make.
-func (s *Server) foreign(ctx context.Context) ([]string, error) {
-	var found []string
+const noDatabase = 1008
 
-	for _, schema := range s.schemas {
-		names, err := s.strings(ctx, "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name", schema)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, name := range names {
-			if full := (sqltext.Name{Schema: schema, Table: name}); !s.owns(full) {
-				found = append(found, schema+"."+name)
-			}
-		}
+// clean removes the databases that this run made. One that holds something else stays, with the notes that say whose it is.
+func (s *Server) clean(ctx context.Context) error {
+	if len(s.schemas) == 0 && s.instrument == "" {
+		return nil
 	}
 
-	return found, nil
-}
+	// The next run may start as soon as this one ends.
+	defer func() { _ = each(ctx, s.keeper, "DO RELEASE_LOCK('"+claimLock+"')") }() //nolint:errcheck // the end of the session does it too
 
-// clean removes the databases that this run made. One that holds something else stays, and is named.
-func (s *Server) clean(ctx context.Context) error {
+	err := s.back(ctx)
+	if err == nil {
+		err = s.halt(ctx)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w. What this run made may still be there. Look at it, and then: %s", err, remedy(s.schemas))
+	}
+
 	var problems []error
 
 	if s.instrument != "" && s.instrument != "YES" {
@@ -331,24 +396,68 @@ func (s *Server) clean(ctx context.Context) error {
 		problems = append(problems, err)
 	}
 
-	strangers, err := s.foreign(ctx)
-	if err != nil {
-		return errors.Join(append(problems, err)...)
-	}
+	left, failed := s.sweep(ctx)
+	problems = append(problems, failed...)
 
-	// The notes go last, so that a run that is killed here can still be recognized.
-	for _, schema := range slices.Backward(s.schemas) {
-		at := slices.IndexFunc(strangers, func(name string) bool { return strings.HasPrefix(name, schema+".") })
-		if at >= 0 {
-			problems = append(problems, fmt.Errorf("%w: the database %s, because it holds %s, which lockcost did not make", ErrLeft, schema, strangers[at]))
-
-			continue
-		}
-
-		if _, err := s.pool.ExecContext(ctx, "DROP DATABASE "+sqltext.Quote(schema)); err != nil {
-			problems = append(problems, fmt.Errorf("remove the database %s: %w", schema, err))
-		}
+	if len(left) > 0 {
+		problems = append(problems, fmt.Errorf("%w. Look at what is left, and when nobody needs it: %s", ErrLeft, remedy(left)))
 	}
 
 	return errors.Join(problems...)
+}
+
+// sweep drops the databases of this run, and returns those that stay and why.
+func (s *Server) sweep(ctx context.Context) (left []string, problems []error) {
+	// The notes go last, and only when no other database is left that they are about.
+	for _, schema := range slices.Backward(s.schemas) {
+		if schema == helperSchema && len(left) > 0 {
+			continue
+		}
+
+		if err := s.remove(ctx, schema); err != nil {
+			problems, left = append(problems, err), append(left, schema)
+		}
+	}
+
+	return left, problems
+}
+
+// remedy removes these databases and the notes about them.
+func remedy(schemas []string) string {
+	return drops(append(slices.DeleteFunc(slices.Clone(schemas), func(schema string) bool { return schema == helperSchema }), helperSchema))
+}
+
+// back waits a moment for a server that starts again.
+func (s *Server) back(ctx context.Context) error {
+	for started := time.Now(); ; time.Sleep(retryEvery) {
+		err := s.pool.PingContext(ctx)
+		if err == nil || time.Since(started) > goneAfter || ctx.Err() != nil {
+			return err //nolint:wrapcheck // the caller says what it means
+		}
+	}
+}
+
+// remove drops a database when all that it holds was made by this run.
+func (s *Server) remove(ctx context.Context, schema string) error {
+	strangers, err := s.foreign(ctx)
+	if err != nil {
+		return err
+	}
+
+	if at := slices.IndexFunc(strangers, func(found object) bool { return found.schema == schema }); at >= 0 {
+		return fmt.Errorf("%w: the database %s, because it holds %s, which is not what lockcost made", ErrLeft, schema, strangers[at])
+	}
+
+	_, err = s.pool.ExecContext(ctx, "DROP DATABASE "+sqltext.Quote(schema))
+	if said, ok := errors.AsType[*mysql.MySQLError](err); err != nil && (!ok || said.Number != noDatabase) {
+		return fmt.Errorf("remove the database %s: %w", schema, err)
+	}
+
+	if schema != helperSchema {
+		if _, err := s.pool.ExecContext(ctx, "DELETE FROM "+notes+" WHERE name = ?", schema); err != nil {
+			return fmt.Errorf("forget the database %s: %w", schema, err)
+		}
+	}
+
+	return nil
 }

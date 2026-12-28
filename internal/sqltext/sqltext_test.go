@@ -18,6 +18,7 @@ const (
 	createsA = "create table a"
 	copiesA  = "create table a copies"
 	guarded  = "ALTER TABLE a ADD b INT, ALGORITHM=X, LOCK=Y"
+	addsB    = "ALTER TABLE a ADD b INT"
 )
 
 func mysql() sqltext.Dialect { return sqltext.Dialect{Version: 80413} }
@@ -116,8 +117,8 @@ func TestReadsWhatAStatementChanges(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a ADD b INT":                                           altersA,
-		"alter table `my db`.`a``b` add b int":                              "alter table my db.a`b",
+		addsB:                                  altersA,
+		"alter table `my db`.`a``b` add b int": "alter table my db.a`b",
 		"ALTER ONLINE IGNORE TABLE IF EXISTS a WAIT 5 ADD b INT":            altersA,
 		"ALTER TABLE a RENAME TO b, ADD c INT":                              "alter table a > b",
 		"ALTER TABLE a ADD c INT, RENAME x.b":                               "alter table a > x.b",
@@ -231,7 +232,7 @@ func TestPutsTheClausesWhereTheServerTakesThem(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a ADD b INT -- why":                                 guarded,
+		addsB + " -- why":                                                guarded,
 		"ALTER TABLE a ADD b INT, ALGORITHM=COPY":                        guarded,
 		"ALTER TABLE a ALGORITHM INPLACE, LOCK = NONE, ADD b INT":        guarded,
 		"ALTER TABLE a ADD lock INT, DROP algorithm":                     "ALTER TABLE a ADD lock INT, DROP algorithm, ALGORITHM=X, LOCK=Y",
@@ -403,7 +404,7 @@ func TestWaitsAsLongAsItTakes(t *testing.T) {
 	t.Parallel()
 
 	for script, want := range map[string]string{
-		"ALTER TABLE a NOWAIT ADD b INT":             "ALTER TABLE a ADD b INT",
+		"ALTER TABLE a NOWAIT ADD b INT":             addsB,
 		"ALTER TABLE x.a WAIT 5 ADD nowait INT":      "ALTER TABLE x.a ADD nowait INT",
 		"DROP TABLE a, b WAIT 1":                     "DROP TABLE a, b",
 		"RENAME TABLE a WAIT 1 TO b, c NOWAIT TO d":  "RENAME TABLE a TO b, c TO d",
@@ -442,29 +443,30 @@ func TestSaysWhatAWriteDoes(t *testing.T) {
 	}
 }
 
-func TestKnowsWhatAStatementMakes(t *testing.T) {
+func TestTellsWhatItCannotSeeThrough(t *testing.T) {
 	t.Parallel()
 
-	for script, want := range map[string]string{
-		"CREATE TABLE IF NOT EXISTS a (b INT)": "a",
-		"CREATE OR REPLACE TABLE x.a (b INT)":  "x.a",
-		"CREATE SEQUENCE IF NOT EXISTS s":      "s",
-		"CREATE OR REPLACE VIEW v AS SELECT 1": "v",
-		"RENAME TABLE a TO b, c TO x.d":        "b x.d",
-		"ALTER TABLE a ADD b INT, RENAME TO c": "c",
-		"CREATE INDEX i ON a (b)":              "",
-		"DROP TABLE a":                         "",
+	for script, want := range map[string]bool{
+		"SET SESSION old_alter_table = ON": true, "CALL a()": true, "PREPARE s FROM 'x'": true, "EXECUTE s": true, "EXECUTE IMMEDIATE 'x'": true,
+		"SET @n = (SELECT 1)": true, "BEGIN NOT ATOMIC UPDATE a SET b = 1; END": true, "LOCK TABLES a WRITE": true, "FLUSH TABLES WITH READ LOCK": true,
+		"LOAD DATA INFILE 'x' INTO TABLE a": true, "ANALYZE UPDATE a SET b = 1": true, "START REPLICA": true, "DO sleep(1)": true, "XA START 'x'": true,
+		"SET STATEMENT alter_algorithm = 'COPY' FOR ALTER TABLE a ADD b INT": true,
+		"SET SESSION lock_wait_timeout = 5":                                  false, "SELECT GET_LOCK('a', 10)": false, "DO RELEASE_LOCK('a')": false, "BEGIN": false, "START TRANSACTION": false,
+		"GRANT SELECT ON a TO b": false, "ANALYZE TABLE a": false, "FLUSH TABLES": false, "UNLOCK TABLES": false, addsB: false,
+		"CREATE TEMPORARY TABLE a (b INT)": false, "DEALLOCATE PREPARE s": false, "SELECT 1 FOR UPDATE": false,
 	} {
-		made := split(t, script, mariadb())[0].Makes()
-		names := make([]string, 0, len(made))
-
-		for _, name := range made {
-			names = append(names, plain(name))
+		if got := split(t, script, mariadb())[0].Blinds(); got != want {
+			t.Errorf("%s: %t", script, got)
 		}
+	}
 
-		if got := strings.Join(names, " "); got != want {
-			t.Errorf("%s: %q, want %q", script, got, want)
-		}
+	body, err := sqltext.One("BEGIN CALL shop.a(1); IF x THEN CALL b(); END IF; END", 1, mysql())
+	if err != nil || strings.Join(body.Calls(), " ") != "a b" || body.Composes() {
+		t.Errorf("%v: calls %q", err, body.Calls())
+	}
+
+	if event := split(t, "CREATE DEFINER = a@b EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM a", mysql())[0]; !event.Schedules() || !event.Alters() {
+		t.Error("an event is not seen")
 	}
 }
 

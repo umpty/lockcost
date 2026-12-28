@@ -423,7 +423,7 @@ func watched(about *subject) []sqltext.Name {
 }
 
 func (j *Judge) rows(ctx context.Context, about *subject, size *sizing, rows int64) (int64, error) {
-	counts := map[sqltext.Name]int64{}
+	counts := map[sqltext.Name]int64{size.table: rows}
 
 	// The tables that a key refers to come first, and all others that the statement is about are as large as they should be.
 	for _, name := range about.beside(size.table) {
@@ -432,6 +432,9 @@ func (j *Judge) rows(ctx context.Context, about *subject, size *sizing, rows int
 		}
 
 		count := max(int64(fewRows), min(rows*half, int64(float64(rows)*j.share(name, size))))
+		if slices.Contains(about.far, name) {
+			count = fewRows
+		}
 
 		made, err := j.lab.Fill(ctx, &lab.Filling{
 			Table: name, Rows: count, Shape: about.before[name], After: about.after[name], Shapes: about.before, Parents: counts, Renamed: about.renamed,

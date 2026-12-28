@@ -15,5 +15,5 @@ lint: vet-prove
 vet-prove:
 	go vet -tags prove ./cmd/lockcost
 
-# The tests with servers take most of the ten minutes that go gives them.
-test: export GOFLAGS += -timeout=17m
+# The tests with servers take most of the twenty five minutes that this gives them.
+test: export GOFLAGS += -timeout=25m
