@@ -442,6 +442,61 @@ func TestSaysWhatAWriteDoes(t *testing.T) {
 	}
 }
 
+func TestKnowsWhatAStatementMakes(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"CREATE TABLE IF NOT EXISTS a (b INT)": "a",
+		"CREATE OR REPLACE TABLE x.a (b INT)":  "x.a",
+		"CREATE SEQUENCE IF NOT EXISTS s":      "s",
+		"CREATE OR REPLACE VIEW v AS SELECT 1": "v",
+		"RENAME TABLE a TO b, c TO x.d":        "b x.d",
+		"ALTER TABLE a ADD b INT, RENAME TO c": "c",
+		"CREATE INDEX i ON a (b)":              "",
+		"DROP TABLE a":                         "",
+	} {
+		made := split(t, script, mariadb())[0].Makes()
+		names := make([]string, 0, len(made))
+
+		for _, name := range made {
+			names = append(names, plain(name))
+		}
+
+		if got := strings.Join(names, " "); got != want {
+			t.Errorf("%s: %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestSeesWhichDatabasesAStatementNames(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]bool{
+		"DROP TABLE colleague.work":               true,
+		"UPDATE a JOIN `Colleague`.b SET a.c = 1": true,
+		"USE colleague":                           true,
+		"DROP DATABASE IF EXISTS colleague":       true,
+		"ALTER TABLE a ADD colleague INT":         false,
+		"UPDATE a SET b = 'colleague.work'":       false,
+	} {
+		if got := split(t, script, mysql())[0].Qualifies("colleague"); got != want {
+			t.Errorf("%s: %t", script, got)
+		}
+	}
+}
+
+func TestTakesTheBeginningOfAnInsert(t *testing.T) {
+	t.Parallel()
+
+	for script, want := range map[string]string{
+		"INSERT INTO a (b) VALUES (1)": "INSERT INTO a (b) ", "INSERT INTO a SET b = 1": "INSERT INTO a ", "REPLACE a": "REPLACE a",
+	} {
+		if got := split(t, script, mysql())[0].Prefix(); got != want {
+			t.Errorf("%s: %q", script, got)
+		}
+	}
+}
+
 func TestSeesTablesOnOtherServers(t *testing.T) {
 	t.Parallel()
 

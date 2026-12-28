@@ -148,6 +148,8 @@ func (e *expected) compare(t *testing.T, answer *answered) {
 
 const archiveTable = "archive"
 
+const cascades = "it also changes rows of orders"
+
 const swap = "CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders;\nRENAME TABLE orders TO old, fresh TO orders;\n" //nolint:unqueryvet // as people write it
 
 func TestFollowsTheStateOfTheTables(t *testing.T) {
@@ -168,15 +170,21 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 		{"INSERT INTO archive (customer_id, total, code) SELECT customer_id, total, code FROM archive", waits, archiveTable, ""},
 		{"REPLACE INTO archive SELECT * FROM orders", waits, ordersTable, ""},
 		{"INSERT INTO settings SELECT id, code FROM orders", waits, ordersTable, ""},
-		{"DELETE FROM customers WHERE id = 1", unjudged, "", "it also changes rows of orders"},
+		{"DELETE FROM customers WHERE id = 1", unjudged, "", cascades},
 		{"UPDATE customers SET name = 'x' WHERE id = 1", moment, "", ""},
-		{"UPDATE settings SET value = 'x' WHERE id = 1", unjudged, "", "it also changes rows of orders"},
+		{"UPDATE settings SET value = 'x' WHERE id = 1", unjudged, "", cascades},
 		{"UPDATE cheap SET total = 1", waits, ordersTable, ""},
 		{"UPDATE settings SET value = busy(1)", unjudged, "", "calls a function"},
 		{"DELETE FROM orders WHERE code = 5", unjudged, "", "made-up rows"},
 		{"UPDATE orders SET total = 1 WHERE id = 5 OR total = 7", waits, ordersTable, ""},
 		{"DELETE FROM orders WHERE code = '5'", moment, "", "one row"},
 		{"INSERT INTO orders (nothing) VALUES (1)", fails, "", "Unknown column"},
+		{"INSERT INTO customers (name) VALUES ('a')", moment, "", ""},
+		{"INSERT INTO customers (name) VALUES ('b')", moment, "", ""},
+		{"UPDATE orders SET nothing = 1", fails, "", "Unknown column"},
+		{"CREATE TABLE gone LIKE archive;\nTRUNCATE gone", free, "", ""},
+		{"CREATE TABLE away (id INT) ENGINE=FEDERATED CONNECTION='mysql://u@production/shop/orders'", unjudged, "", "lives on another server"},
+		{"USE shop;\nUPDATE customers SET name = 'x' WHERE id = 2", moment, "", ""},
 		{"DROP TABLE IF EXISTS never", free, "", "there is no such table"},
 		{"CREATE PROCEDURE p() SELECT 1;\nDROP PROCEDURE p", free, "", ""},
 	})
@@ -192,6 +200,7 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 			waits, "orders", "",
 		},
 		{"CREATE TABLE bare LIKE archive;\nALTER TABLE bare ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
+		{"ALTER TABLE parted EXCHANGE PARTITION late WITH TABLE arch", unjudged, "", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch", stands, "arch parted", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION early WITH TABLE arch WITHOUT VALIDATION", moment, "", ""},
 		{"DROP TABLE archive;\nCREATE TABLE archive (id INT PRIMARY KEY);\nALTER TABLE archive ADD COLUMN x INT", moment, "", ""},
@@ -237,7 +246,8 @@ func TestHasTheStateAndTheSettingsOfProduction(t *testing.T) {
 	made := produce(t, mysqlImage)
 	add := "ALTER TABLE orders ADD COLUMN x INT"
 
-	once := known(mysqlVersion, mysqlBuild, `{"inside": "shop/orders", "columns": 9, "versions": 1}`)
+	once := known(mysqlVersion, mysqlBuild, `{"inside": "shop/orders", "columns": 9, "versions": 1}`,
+		`{"variable": "character_set_server", "value": "latin1"}`, `{"variable": "collation_server", "value": "latin1_german1_ci"}`)
 	made.expect(t, once, []expected{{add, moment, "", ""}, {add + ";\nALTER TABLE orders ADD COLUMN y INT", moment, "", ""}})
 
 	// What a session can have it gets, and what it cannot have is refused.
@@ -260,6 +270,45 @@ func TestHasTheStateAndTheSettingsOfProduction(t *testing.T) {
 	out, _, code := program(t, []string{password}, append(arguments, "--other-version")...)
 	if code != 0 || !strings.Contains(out, "OTHER SETTINGS innodb_default_row_format") {
 		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
+// Before 10.6 MariaDB only tells how many rows a statement locked in all tables together.
+func TestFindsLocksOnOlderServers(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, "mariadb:10.5.29", "--performance-schema=ON")
+	made.expectTogether(t, known("10.5.29-MariaDB", "mariadb.org binary distribution", `{"variable": "tx_isolation", "value": "REPEATABLE-READ"}`), []expected{
+		{"UPDATE orders SET total = 1", waits, ordersTable, ""},
+		{"INSERT INTO settings SELECT id, code FROM orders", waits, ordersTable, ""},
+		{"CREATE TABLE fresh LIKE orders;\nINSERT INTO fresh SELECT * FROM orders", waits, ordersTable, ""},
+		{"DELETE FROM orders WHERE code = 'x'", moment, "", "one row"},
+		{"DELETE FROM customers WHERE id = 1", unjudged, "", cascades},
+	})
+}
+
+func TestNeedsASchemaToKnowThatNothingIsThere(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, mysqlImage)
+	migration := save(t, t.TempDir(), "migration.sql", "DROP TABLE IF EXISTS orders;\n")
+
+	out, problems, code := program(t, []string{password}, checks, "--limit", "1m", serverOption, "mysql://root@"+made.address, migration)
+	if code != 3 || !strings.Contains(out, "because no --schema was given") {
+		t.Errorf("exit %d: %s\n%s", code, out, problems)
+	}
+
+	schema := save(t, t.TempDir(), "schema.sql", "CREATE TABLE a (id INT) ENGINE=SPIDER;\n")
+
+	_, problems, code = program(t, []string{password}, checks, serverOption, "mysql://root@"+made.address, schemaOption, schema, migration)
+	if code != 3 || !strings.Contains(problems, "lives on another server") {
+		t.Errorf("exit %d: %s", code, problems)
+	}
+
+	if left := made.count(t, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name LIKE 'lockcost%'"); left != 0 {
+		t.Errorf("%d databases are left", left)
 	}
 }
 
