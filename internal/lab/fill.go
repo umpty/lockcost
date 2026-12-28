@@ -76,14 +76,14 @@ func (l *Lab) Shape(ctx context.Context, name sqltext.Name) (*Shape, error) {
 		return nil, fmt.Errorf("read the columns of %s: %w", name, err)
 	}
 
-	if err := l.keys(ctx, name, shape); err != nil {
+	if err := l.references(ctx, name, shape); err != nil {
 		return nil, err
 	}
 
 	return shape, l.json(ctx, name, shape)
 }
 
-func (l *Lab) keys(ctx context.Context, name sqltext.Name, shape *Shape) error {
+func (l *Lab) references(ctx context.Context, name sqltext.Name, shape *Shape) error {
 	if err := l.indexes(ctx, name, shape); err != nil {
 		return err
 	}
@@ -277,7 +277,10 @@ func (l *Lab) count(ctx context.Context, upTo int64) error {
 	numbers := helperSchema + ".numbers"
 
 	if l.numbered == 0 {
-		if err := each(ctx, l.admin, "CREATE TABLE "+numbers+" (n BIGINT PRIMARY KEY) ENGINE=InnoDB", "INSERT INTO "+numbers+" VALUES (1)"); err != nil {
+		err := l.own(ctx, "numbers", func() error {
+			return each(ctx, l.admin, "CREATE TABLE "+numbers+" (n BIGINT PRIMARY KEY) ENGINE=InnoDB", "INSERT INTO "+numbers+" VALUES (1)")
+		})
+		if err != nil {
 			return err
 		}
 
@@ -322,26 +325,8 @@ func (f *Filling) expressions() (columns, values []string, err error) {
 func (f *Filling) expression(read *column, length int64) (string, error) {
 	source := number{n: fmt.Sprintf("(n + %d)", f.Offset), salt: read.name, unique: f.unique(read.name), ordered: read.name == f.Shape.primary}
 
-	found, refers := f.Shape.parents[read.name]
-	if !refers && f.After != nil {
-		found, refers = f.After.parents[read.name]
-	}
-
-	if shape := f.Shapes[found.table]; refers && shape != nil && found.table != f.Table {
-		rows := max(f.Parents[found.table], 1)
-		pick := fmt.Sprintf("(1 + CRC32(CONCAT(n, '%s')) MOD %d)", strings.ReplaceAll(found.constraint, "'", ""), rows)
-
-		if source.unique {
-			pick = fmt.Sprintf("(1 + (n - 1) MOD %d)", rows)
-		}
-
-		if at := slices.IndexFunc(shape.columns, func(c column) bool { return strings.EqualFold(c.name, found.column) }); at >= 0 {
-			target := &Filling{Table: found.table, Shape: shape, Shapes: map[sqltext.Name]*Shape{}}
-			referred := shape.columns[at]
-
-			return referred.value(number{n: pick, salt: referred.name, unique: target.unique(referred.name), ordered: referred.name == shape.primary},
-				target.lengths()[referred.name])
-		}
+	if value, ok, err := f.reference(read, source); ok {
+		return value, err
 	}
 
 	if f.After != nil {
@@ -353,6 +338,40 @@ func (f *Filling) expression(read *column, length int64) (string, error) {
 	}
 
 	return read.value(source, length)
+}
+
+// reference makes a value that a row of the parent has, when the column holds a foreign key.
+func (f *Filling) reference(read *column, source number) (value string, ok bool, err error) {
+	found, refers := f.Shape.parents[read.name]
+	if !refers && f.After != nil {
+		found, refers = f.After.parents[read.name]
+	}
+
+	if shape := f.Shapes[found.table]; refers && shape != nil && found.table != f.Table {
+		rows := max(f.Parents[found.table], 1)
+		pick := fmt.Sprintf("(1 + CRC32(CONCAT(n, '%s')) MOD %d)", strings.ReplaceAll(found.constraint, "'", ""), rows)
+
+		// The last parent has one child only, so that it can be deleted next to a statement without much work.
+		if rows > 1 {
+			pick = fmt.Sprintf("IF(n = 1, %d, (1 + CRC32(CONCAT(n, '%s')) MOD %d))", rows, strings.ReplaceAll(found.constraint, "'", ""), rows-1)
+		}
+
+		if source.unique {
+			pick = fmt.Sprintf("(1 + (n - 1) MOD %d)", rows)
+		}
+
+		if at := slices.IndexFunc(shape.columns, func(c column) bool { return strings.EqualFold(c.name, found.column) }); at >= 0 {
+			target := &Filling{Table: found.table, Shape: shape, Shapes: map[sqltext.Name]*Shape{}}
+			referred := shape.columns[at]
+
+			value, err = referred.value(number{n: pick, salt: referred.name, unique: target.unique(referred.name), ordered: referred.name == shape.primary},
+				target.lengths()[referred.name])
+
+			return value, true, err
+		}
+	}
+
+	return "", false, nil
 }
 
 // before returns the name that a column had before the change.

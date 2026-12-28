@@ -358,6 +358,7 @@ type answered struct {
 	Stopped []string  `json:"stopped"`
 	Finding bool      `json:"finding"`
 	Reason  string    `json:"reason"`
+	Why     string    `json:"why"`
 	Lock    string    `json:"lock"`
 	Algo    string    `json:"algorithm"`
 	Guard   string    `json:"guard"`
@@ -378,7 +379,17 @@ type answers struct {
 }
 
 //nolint:gochecknoglobals // all tests share the machine
-var stage = make(chan struct{}, 1)
+var stage = make(chan struct{}, servers())
+
+// servers is how many servers that stand for production run at once, next to the scratch server of each. A Mac has
+// room for two databases altogether, a worker of GitHub for four.
+func servers() int {
+	if os.Getenv("CI") != "" {
+		return 2
+	}
+
+	return 1
+}
 
 type production struct {
 	name    string

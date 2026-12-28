@@ -116,6 +116,7 @@ func TestDoubtsWhatAnEarlierStatementDecides(t *testing.T) {
 	t.Parallel()
 
 	by := judging(nil)
+	by.lived = []sqltext.Name{named(orders), named("lines")}
 	by.doubts = []sqltext.Statement{one(t, "CREATE OR REPLACE TABLE orders (id INT)"), one(t, "CREATE TEMPORARY TABLE picked (id INT)")}
 
 	for text, want := range map[string]bool{
@@ -125,6 +126,7 @@ func TestDoubtsWhatAnEarlierStatementDecides(t *testing.T) {
 		"CREATE TABLE a AS SELECT id FROM picked":              true,
 		"ALTER TABLE lines ADD x INT":                          false,
 		"UPDATE lines SET a = 1":                               false,
+		"UPDATE lines JOIN orders SET a = 1":                   true,
 	} {
 		if err := by.doubted(one(t, text)); (err != nil) != want || want && !errors.Is(err, errBefore) {
 			t.Errorf("%s: %v", text, err)
@@ -174,5 +176,115 @@ func TestTriesTheBestWaysFirst(t *testing.T) {
 
 	if got := reasons([]string{"a", "b", "c"}); got != "a. c" || reasons([]string{"a", "a"}) != "a" || reasons(nil) != "" {
 		t.Errorf("reasons: %q", got)
+	}
+}
+
+const pay = "pay"
+
+// chained is a shop in which orders is in use, and what the migration made hangs on it in several ways.
+func chained(t *testing.T) *graph {
+	t.Helper()
+
+	ways := func() map[sqltext.Name][]sqltext.Name { return map[sqltext.Name][]sqltext.Name{} }
+	drawn := &graph{uses: ways(), changes: ways(), keys: ways(), children: ways(), reached: map[sqltext.Name]bool{}}
+	all := []sqltext.Name{named(orders), named("audit"), named("totals"), named("daily"), named("recent"), named(pay), named("part"), named("alone"), named("called")}
+	dialect := sqltext.Dialect{Version: 80413}
+
+	drawn.trigger(named(orders), &lab.Body{Event: "UPDATE", Text: "BEGIN INSERT INTO audit VALUES (NEW.id); END"}, all, dialect)
+	drawn.trigger(named("audit"), &lab.Body{Event: "INSERT", Text: "UPDATE totals SET n = n + 1"}, all, dialect)
+	drawn.trigger(named("audit"), &lab.Body{Event: "DELETE", Text: "DELETE FROM daily"}, all, dialect)
+	drawn.key(&lab.Key{Child: named(pay), Parent: named(orders)})
+	drawn.key(&lab.Key{Child: named("part"), Parent: named(pay), Cascades: true})
+	drawn.key(&lab.Key{Child: named("deep"), Parent: named("part"), Cascades: true})
+
+	for name, query := range map[string]string{"recent": "SELECT * FROM daily", "alone": "SELECT * FROM orders"} {
+		if err := drawn.view(named(name), query, all, dialect); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return drawn
+}
+
+func TestFindsWhatIsInUse(t *testing.T) {
+	t.Parallel()
+
+	fresh := []sqltext.Name{named("audit"), named("totals"), named("daily"), named(pay), named("part"), named("alone"), named("called")}
+	all := append(slices.Clone(fresh), named(orders), named("recent"))
+	drawn := chained(t)
+	drawn.loose = []sqltext.Name{named("called")}
+	drawn.spread(all, fresh)
+
+	for _, name := range all {
+		if want := name != named("alone"); drawn.reached[name] != want {
+			t.Errorf("%s is in use: %t", name.Table, !want)
+		}
+	}
+
+	by := judging(large())
+	by.fresh, by.graph = fresh, drawn
+
+	if by.isFresh(named("audit")) || !by.isFresh(named("alone")) {
+		t.Error("what a trigger leads to counts as unused, or what only reads a table as used")
+	}
+
+	drawn = chained(t)
+	drawn.open = true
+	drawn.spread(all, fresh)
+
+	if !drawn.reached[named("alone")] {
+		t.Error("a routine that cannot be read reaches everything")
+	}
+}
+
+func TestFindsWhoStandsStillToo(t *testing.T) {
+	t.Parallel()
+
+	drawn := chained(t)
+
+	for name, want := range map[string][3]string{
+		"totals": {"alone audit orders", "audit orders", ""}, pay: {"alone orders part", "", ""}, "part": {"deep pay", "", pay}, "deep": {"part pay", "", "part pay"}, "daily": {"alone audit orders recent", "audit", ""},
+	} {
+		writers, parents := drawn.held(named(name))
+		got := [3]string{}
+
+		for i, names := range [][]sqltext.Name{drawn.before([]sqltext.Name{named(name)}), writers, parents} {
+			tables := make([]string, 0, len(names))
+			for _, found := range names {
+				tables = append(tables, found.Table)
+			}
+
+			slices.Sort(tables)
+			got[i] = strings.Join(tables, " ")
+		}
+
+		if got != want {
+			t.Errorf("%s: %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestSeesNothingBehindABlindSpot(t *testing.T) {
+	t.Parallel()
+
+	by := judging(nil)
+	by.unseen(one(t, "LOCK TABLES orders WRITE"))
+
+	add := one(t, addColumn)
+	if by.doubted(add) == nil || by.doubted(one(t, "SELECT RELEASE_LOCK('a')")) != nil {
+		t.Error("after LOCK TABLES")
+	}
+
+	by.unseen(one(t, "UNLOCK TABLES"))
+
+	if err := by.doubted(add); err != nil {
+		t.Errorf("after UNLOCK TABLES: %v", err)
+	}
+
+	by.unseen(one(t, "CALL a()"))
+	by.unseen(one(t, "UNLOCK TABLES"))
+
+	if by.doubted(add) == nil {
+		t.Error("after CALL")
 	}
 }

@@ -47,6 +47,10 @@ func (s *Snapshot) Names() []sqltext.Name {
 
 // Snapshot keeps the definition of these tables. Tables that are not there are skipped.
 func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, error) {
+	if err := l.intact(ctx); err != nil {
+		return nil, err
+	}
+
 	all, err := l.Tables(ctx)
 	if err != nil {
 		return nil, err
@@ -59,10 +63,6 @@ func (l *Lab) Snapshot(ctx context.Context, names []sqltext.Name) (*Snapshot, er
 	}
 
 	for _, name := range all {
-		if !l.owns(name) {
-			return nil, fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
-		}
-
 		if !slices.Contains(names, name) {
 			snapshot.others = append(snapshot.others, name)
 
@@ -219,6 +219,10 @@ func (l *Lab) inside(ctx context.Context) ([]inside, error) {
 // Restore puts the tables of a snapshot back and removes what came since. The tables have no rows
 // but those that fill gives them, before their triggers are there to see it.
 func (l *Lab) Restore(ctx context.Context, snapshot *Snapshot, fill func(context.Context) error) error {
+	if err := l.intact(ctx); err != nil {
+		return err
+	}
+
 	if err := l.clear(ctx, snapshot.others); err != nil {
 		return err
 	}
@@ -289,11 +293,7 @@ func (l *Lab) show(ctx context.Context, views map[sqltext.Name]string) error {
 			continue
 		}
 
-		if !l.owns(name) {
-			return fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
-		}
-
-		if err := each(ctx, l.admin, "DROP VIEW "+name.String()); err != nil {
+		if err := l.own(ctx, name.Table, func() error { return each(ctx, l.admin, "DROP VIEW "+name.String()) }); err != nil {
 			return err
 		}
 	}
@@ -318,7 +318,12 @@ func (l *Lab) compose(ctx context.Context, missing []sqltext.Name, views map[sql
 		)
 
 		for _, name := range missing {
-			if err := each(ctx, l.admin, "CREATE VIEW "+name.String()+" AS "+views[name]); err != nil {
+			err := l.own(ctx, name.Table, func() error { return each(ctx, l.admin, "CREATE VIEW "+name.String()+" AS "+views[name]) })
+			if errors.Is(err, ErrForeign) {
+				return err
+			}
+
+			if err != nil {
 				left, problems = append(left, name), append(problems, err)
 			}
 		}
@@ -345,11 +350,7 @@ func (l *Lab) clear(ctx context.Context, others []sqltext.Name) error {
 			continue
 		}
 
-		if !l.owns(name) {
-			return fmt.Errorf("%w: %s appeared, and lockcost did not make it", ErrForeign, name)
-		}
-
-		if err := each(ctx, l.admin, "DROP TABLE "+name.String()); err != nil {
+		if err := l.own(ctx, name.Table, func() error { return each(ctx, l.admin, "DROP TABLE "+name.String()) }); err != nil {
 			return err
 		}
 	}
@@ -360,8 +361,19 @@ func (l *Lab) clear(ctx context.Context, others []sqltext.Name) error {
 // arm gives a table its triggers.
 func (l *Lab) arm(ctx context.Context, kept *table) error {
 	for _, trigger := range kept.triggers {
+		read, err := sqltext.One(trigger[1], 1, l.Dialect)
+		if err == nil {
+			err = l.guard(ctx, read.Mentions)
+		}
+
+		if err != nil {
+			return err
+		}
+
 		mode := "SET SESSION sql_mode = '" + trigger[0] + "'"
-		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), mode, trigger[1], looseMode); err != nil {
+
+		err = errors.Join(each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), mode, trigger[1], looseMode), l.seal(ctx))
+		if err != nil {
 			return err
 		}
 	}
@@ -370,11 +382,13 @@ func (l *Lab) arm(ctx context.Context, kept *table) error {
 }
 
 func (l *Lab) rebuild(ctx context.Context, kept *table) error {
-	if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create); err != nil {
-		return err
-	}
+	return l.own(ctx, kept.name.Table, func() error {
+		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create); err != nil {
+			return err
+		}
 
-	return l.hide(ctx, kept.name, kept.hidden)
+		return l.hide(ctx, kept.name, kept.hidden)
+	})
 }
 
 // Why a table could not be made like the one in production.
@@ -394,8 +408,8 @@ func (l *Lab) Match(ctx context.Context, name sqltext.Name) error {
 
 	delete(l.hidden, name)
 
-	err := l.hide(ctx, name, hidden)
-	if err != nil && !errors.Is(err, ErrDrift) {
+	err := l.own(ctx, name.Table, func() error { return l.hide(ctx, name, hidden) })
+	if err != nil && !errors.Is(err, ErrDrift) && !errors.Is(err, ErrForeign) {
 		return fmt.Errorf("%w: %w", ErrHidden, err)
 	}
 

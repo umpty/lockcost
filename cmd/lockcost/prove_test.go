@@ -34,6 +34,8 @@ type proof struct {
 	// open says that the honest answer is that it is not judged, and unsized that no time can be given.
 	open    bool
 	unsized bool
+	// there are the tables that production had before the migration. Whatever ties them to others, they are watched.
+	there []string
 }
 
 // The tables of a case are t, p (a parent) and k (a child), with the number of the case behind it.
@@ -77,6 +79,7 @@ func proofs() []proof {
 		{setup: child, statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"p"}},
 		{setup: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"k"}},
 		{setup: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", statement: "ALTER TABLE t ADD COLUMN extra INT", also: []string{"k"}},
+		{setup: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE)", statement: "ALTER TABLE k ADD COLUMN extra INT", also: []string{"k"}},
 		{statement: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))"},
 		{statement: "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.note = 'x'"},
 		{setup: "CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.note = 'x'", statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL"},
@@ -130,6 +133,29 @@ func chains() []proof {
 		{statement: "ALTER TABLE t NOWAIT ADD COLUMN extra INT"},
 		{statement: "ALTER TABLE t CHANGE code sku VARCHAR(40) NOT NULL"},
 		{statement: "DROP TABLE IF EXISTS n"},
+		{
+			earlier:   "CREATE TABLE n LIKE t; CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW INSERT INTO n (user_id, total, code) VALUES (NEW.user_id, NEW.total, NEW.code); INSERT INTO n SELECT * FROM t",
+			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
+		},
+		{
+			setup:     "CREATE TABLE e (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL); INSERT INTO e VALUES (1, 1); CREATE VIEW v AS SELECT id, total FROM e",
+			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL); INSERT INTO n SELECT id, total FROM t; CREATE OR REPLACE VIEW v AS SELECT id, total FROM n",
+			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"n"},
+		},
+		{
+			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, FOREIGN KEY (id) REFERENCES t (id)); INSERT INTO n SELECT id, total FROM t",
+			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
+		},
+		{
+			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, FOREIGN KEY (id) REFERENCES t (id) ON DELETE CASCADE); INSERT INTO n SELECT id, total FROM t",
+			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
+		},
+		{
+			earlier:   "CREATE TABLE n (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(40)); CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW INSERT INTO n (note) VALUES (NEW.code); UPDATE t SET total = 5",
+			statement: "ALTER TABLE n MODIFY note VARCHAR(90)", unsized: true,
+		},
+		{setup: "CREATE TRIGGER g AFTER INSERT ON p FOR EACH ROW INSERT INTO t (user_id, total, code) VALUES (1, 2, NEW.code)", statement: copying, also: []string{"p"}},
+		{earlier: "CREATE TABLE n LIKE t; INSERT INTO n SELECT * FROM t", statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL"},
 		{statement: "INSERT INTO t (user_id, total, code) VALUES (1, 2, 'three')"},
 	}
 }
@@ -227,6 +253,8 @@ func TestProveAnswers(t *testing.T) {
 	}
 
 	for i, one := range cases {
+		one.there = made.tables(t, i)
+
 		if earlier := steps(one.earlier, i); len(earlier) > 0 {
 			made.do(t, earlier...)
 		}
@@ -237,14 +265,93 @@ func TestProveAnswers(t *testing.T) {
 
 	t.Logf("%d of %d times were within the range", timed-missed, timed)
 
-	// One run has some thirty times, and one slow worker makes several of them late. All versions together tell more.
-	if missed*6 > timed {
-		t.Errorf("more than one time in six was outside of the range")
+	if missed*20 > timed {
+		t.Errorf("more than one time in twenty was outside of the range")
 	}
 }
 
 func steps(text string, number int) []string {
 	return slices.DeleteFunc(strings.Split(rename(text, number), "; "), func(step string) bool { return step == "" })
+}
+
+// tables lists those of a case that are there now.
+func (p *production) tables(t *testing.T, number int) []string {
+	t.Helper()
+
+	rows, err := p.db.QueryContext(t.Context(), "SELECT table_name FROM information_schema.tables WHERE table_schema = 'shop' AND table_type = 'BASE TABLE' AND table_name REGEXP ?",
+		"^[a-z]"+strconv.Itoa(number)+"$")
+	check(t, err)
+
+	defer rows.Close()
+
+	var found []string
+
+	for rows.Next() {
+		var name string
+
+		check(t, rows.Scan(&name))
+
+		found = append(found, name)
+	}
+
+	check(t, rows.Err())
+
+	return found
+}
+
+// every returns a change of each kind that finds no row, and with it locks what triggers and keys lead to.
+func (p *production) every(t *testing.T, table string) []string {
+	t.Helper()
+
+	rows, err := p.db.QueryContext(t.Context(), "SELECT column_name FROM information_schema.columns WHERE table_schema = 'shop' AND table_name = ? AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position", table)
+	check(t, err)
+
+	defer rows.Close()
+
+	var columns, same []string
+
+	for rows.Next() {
+		var name string
+
+		check(t, rows.Scan(&name))
+
+		columns, same = append(columns, name), append(same, name+" = "+name)
+	}
+
+	check(t, rows.Err())
+
+	listed := strings.Join(columns, ", ")
+
+	return []string{
+		"DELETE FROM " + table + " WHERE 1 = 0", "UPDATE " + table + " SET " + strings.Join(same, ", ") + " WHERE 1 = 0",
+		"INSERT INTO " + table + " (" + listed + ") SELECT " + listed + " FROM " + table + " WHERE 1 = 0",
+	}
+}
+
+// parent returns the deletion of a row that a row of another table refers to, or nothing.
+func (p *production) parent(t *testing.T, table string) string {
+	t.Helper()
+
+	var child, column, refers string
+
+	err := p.db.QueryRowContext(t.Context(), `SELECT table_name, column_name, referenced_column_name FROM information_schema.key_column_usage
+		WHERE table_schema = 'shop' AND referenced_table_name = ? LIMIT 1`, table).Scan(&child, &column, &refers)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
+
+	check(t, err)
+
+	var value string
+
+	err = p.db.QueryRowContext(t.Context(), "SELECT "+column+" FROM shop."+child+" WHERE "+column+" IS NOT NULL LIMIT 1").Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
+
+	check(t, err)
+
+	return "DELETE FROM " + table + " WHERE " + refers + " = " + value
 }
 
 // build makes the tables of a case, with the rows and the history that they have in production.
@@ -380,10 +487,17 @@ type seen struct {
 func (p *production) compare(t *testing.T, number int, statement string, one proof, answer answered) {
 	t.Helper()
 
-	tables := []string{"t" + strconv.Itoa(number)}
+	// Those that the migration made count when a case or the answer says that they are in use by now.
+	tables := slices.Clone(one.there)
 	for _, also := range one.also {
 		tables = append(tables, also+strconv.Itoa(number))
 	}
+
+	now := p.tables(t, number)
+	tables = slices.DeleteFunc(append(tables, answer.Stopped...), func(table string) bool { return !slices.Contains(now, table) })
+
+	slices.Sort(tables)
+	tables = slices.Compact(tables)
 
 	if answer.Verdict == "fails" {
 		if err := p.attempt(t, statement); err == nil {
@@ -440,7 +554,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	least := visible + truth.hiccup
 	if answer.Algo == "INSTANT" {
 		// The server took that word on a twin with the same history, so nothing was copied. It only has to be a moment.
-		least = time.Second + truth.hiccup
+		least = min(visible, 500*time.Millisecond) + truth.hiccup
 	}
 
 	// A statement that goes through the rows comes to the one of the witness at any time, so the wait can be a part of it.
@@ -472,9 +586,13 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	slices.Sort(stopped)
 
 	report := fmt.Sprintf("%-22s %s: %v (%s %s), took %v, reads stood on %v, writes on %v, longest write %v, longest hiccup %v", answer.Verdict, statement, answer.Stopped,
-		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, truth.writes[tables[0]].Round(time.Millisecond), truth.hiccup.Round(time.Millisecond))
+		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, longest(truth.writes).Round(time.Millisecond), truth.hiccup.Round(time.Millisecond))
 	if answer.Seconds != nil {
 		report += fmt.Sprintf(", said %.2f to %.2f s", answer.Seconds.Low, answer.Seconds.High)
+	}
+
+	if answer.Why != "" {
+		report += ", because " + answer.Why
 	}
 
 	t.Log(report)
@@ -490,7 +608,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("WRONG, it locks: %s", report)
 		}
 
-		if answer.Verdict != "online" && truth.took > time.Second+truth.slow {
+		if answer.Verdict == "moment" && truth.took > time.Second+truth.slow {
 			t.Errorf("WRONG, no moment: %s", report)
 		}
 	case "writes wait":
@@ -505,7 +623,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("NO ANSWER: %s: %s", report, answer.Reason)
 	}
 
-	if one.unsized && answer.Verdict != "moment" && (answer.Seconds != nil || !answer.Finding) {
+	if one.unsized && answer.Verdict != "moment" && (answer.Seconds != nil || !answer.Finding && answer.Verdict != "online") {
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
@@ -603,8 +721,10 @@ func (p *production) open(t *testing.T, query string) func() {
 
 	// Changing a parent also locks its children, which reading it for an update does not.
 	if table, writes := strings.CutSuffix(strings.TrimPrefix(query, "SELECT * FROM "), " LIMIT 1 FOR UPDATE"); writes {
-		_, err := session.ExecContext(t.Context(), "DELETE FROM "+table+" WHERE 1 = 0")
-		check(t, err)
+		for _, step := range p.every(t, table) {
+			_, err := session.ExecContext(t.Context(), step)
+			check(t, err)
+		}
 	}
 
 	return func() {
@@ -661,6 +781,14 @@ func (p *production) sees(t *testing.T) {
 	t.Logf("a wait counts as a lock from %v on, on top of the longest hiccup", visible)
 }
 
+func longest(waits map[string]time.Duration) (most time.Duration) {
+	for _, waited := range waits {
+		most = max(most, waited)
+	}
+
+	return most
+}
+
 func changesRows(statement string) bool {
 	return regexp.MustCompile(`^(UPDATE|DELETE|INSERT|REPLACE)| SELECT `).MatchString(statement)
 }
@@ -678,6 +806,24 @@ func once(session *sql.Conn, query string) error {
 	}
 
 	return nil
+}
+
+// undone makes a change and takes it back. That others refer to the row is an answer too.
+func undone(session *sql.Conn, change string) error {
+	if _, err := session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
+		return err
+	}
+
+	_, changed := session.ExecContext(context.Background(), change)
+	if _, err := session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		return err
+	}
+
+	if changed != nil && (strings.Contains(changed.Error(), "1451") || strings.Contains(changed.Error(), "1213")) {
+		return nil
+	}
+
+	return changed
 }
 
 func drain(ctx context.Context, session *sql.Conn, query string) error {
@@ -722,8 +868,19 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			query := "SELECT * FROM " + table + " LIMIT 1"
 			into := truth.reads
 
+			var more []string
+
 			if writes {
 				query, into = "SELECT * FROM "+table+" LIMIT 1 FOR UPDATE", truth.writes
+
+				// What a trigger or a key leads to only shows next to a change of the definition. A change of rows locks rows.
+				if !changesRows(statement) {
+					more = p.every(t, table)
+
+					if gone := p.parent(t, table); gone != "" {
+						more = append(more, gone)
+					}
+				}
 
 				// Next to a change of rows only another change shows which index is locked.
 				if changesRows(statement) && slices.Contains([]string{"t", "p", "n", "o"}, table[:1]) {
@@ -740,6 +897,12 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 				for {
 					from := time.Now()
 					err := once(session, query)
+					for _, step := range more {
+						if err == nil {
+							err = undone(session, step)
+						}
+					}
+
 					to := time.Now()
 
 					lock.Lock()
@@ -758,9 +921,9 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 						ready.Done()
 					}
 
-					// A table that is dropped or renamed is gone for the witness too.
+					// A table that is dropped or renamed is gone for the witness too, and so is a column.
 					if err != nil {
-						if !strings.Contains(err.Error(), "1146") {
+						if !strings.Contains(err.Error(), "1146") && !strings.Contains(err.Error(), "1054") {
 							t.Errorf("%s next to %s: %v", query, statement, err)
 						}
 

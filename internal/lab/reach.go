@@ -40,7 +40,10 @@ func (l *Lab) Reach(ctx context.Context, statement string, tables []sqltext.Name
 		return reach, err
 	}
 
-	defer func() { _ = each(context.WithoutCancel(ctx), l.mover, "ROLLBACK") }() //nolint:errcheck // the tables are thrown away next
+	defer func() {
+		_ = each(context.WithoutCancel(ctx), l.mover, "ROLLBACK") //nolint:errcheck // the tables are thrown away next
+		_ = l.seal(context.WithoutCancel(ctx))                    //nolint:errcheck // what is not noted is taken for that of somebody else
+	}()
 
 	var err error
 	if reach.Indexed, err = l.indexed(ctx, statement); err != nil {

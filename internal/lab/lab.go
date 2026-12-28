@@ -47,8 +47,6 @@ type Lab struct {
 	numbered int64
 	// buffer is what the memory for tables was last set to.
 	buffer int64
-	// place is the database that a schema is in while it is loaded.
-	place string
 	// Loaded says that a schema was given.
 	Loaded bool
 }
@@ -73,6 +71,13 @@ func Prepare(ctx context.Context, server *Server, schema string, hidden map[sqlt
 	if err := lab.mover.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&lab.movers); err != nil {
 		return nil, fmt.Errorf("open a session: %w", err)
 	}
+
+	var admins int64
+	if err := lab.admin.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&admins); err != nil {
+		return nil, fmt.Errorf("open a session: %w", err)
+	}
+
+	server.sessions = []int64{lab.movers, admins}
 
 	if err := lab.loose(ctx); err != nil {
 		return nil, err
@@ -139,7 +144,7 @@ func (l *Lab) Load(ctx context.Context, dump string) error {
 		}
 	}
 
-	l.Loaded, l.place = len(statements) > 0, ""
+	l.Loaded = len(statements) > 0
 
 	if err := l.loose(ctx); err != nil {
 		return err
@@ -173,28 +178,11 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 		return err
 	}
 
-	l.announce(statement)
-
-	if err := each(ctx, l.admin, statement.Text); err != nil {
+	if err := l.guard(ctx, statement.Mentions); err != nil {
 		return err
 	}
 
-	if change.Kind == sqltext.Use {
-		l.place = change.Targets[0].Table
-	}
-
-	return nil
-}
-
-// announce notes what a statement is about to make.
-func (l *Lab) announce(statement sqltext.Statement) {
-	for _, name := range statement.Makes() {
-		if name.Schema == "" && l.place != "" {
-			name.Schema = l.place
-		}
-
-		l.note(l.Full(name))
-	}
+	return errors.Join(each(ctx, l.admin, statement.Text), l.seal(ctx))
 }
 
 // Session runs a statement in the session that migrates, such as a setting.
@@ -229,9 +217,6 @@ func (l *Lab) Full(name sqltext.Name) sqltext.Name {
 
 // Same is the name in the form in which two of them can be compared.
 func (l *Lab) Same(name sqltext.Name) sqltext.Name { return l.name(l.Full(name)) }
-
-// Mine reports whether this run made the table or view.
-func (l *Lab) Mine(name sqltext.Name) bool { return l.owns(name) }
 
 // Tables lists the tables that are there now.
 func (l *Lab) Tables(ctx context.Context) ([]sqltext.Name, error) {

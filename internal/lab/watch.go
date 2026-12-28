@@ -79,6 +79,11 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 		return run, fmt.Errorf("run %s: %w", Short(statement), ctx.Err())
 	}
 
+	err = l.seal(ctx)
+	if err != nil {
+		return run, err
+	}
+
 	run.Took, run.Copied, run.Refused = ended.Sub(started), copied, refused
 	run.Stalls = beats.stalls(started, ended)
 
@@ -130,9 +135,7 @@ func (l *Lab) permit(ctx context.Context, statement string) (sqltext.Statement, 
 		return read, err
 	}
 
-	l.announce(read)
-
-	return read, nil
+	return read, l.guard(ctx, read.Mentions)
 }
 
 // move runs a statement of which only the effect matters.
@@ -144,7 +147,7 @@ func (l *Lab) move(ctx context.Context, statement string) error {
 
 	_, err = l.carry(ctx, read)
 
-	return err
+	return errors.Join(err, l.seal(ctx))
 }
 
 // carry runs a statement in the session that migrates and returns how many rows went through the server.
@@ -251,19 +254,9 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 
 	for _, table := range tables {
 		for _, writes := range []bool{false, true} {
-			query := everything(table) + " LIMIT 1"
-			if writes {
-				query += " FOR UPDATE"
-			}
+			about := &beat{table: table, writes: writes}
 
-			session, err := l.session(ctx, l.Schema)
-			if err == nil {
-				err = touch(ctx, session, query)
-				if err != nil {
-					err = errors.Join(err, session.Close())
-				}
-			}
-
+			session, act, err := l.prepared(ctx, about, tables)
 			if err != nil {
 				heard.end()
 
@@ -273,7 +266,7 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 			heard.group.Go(func() {
 				defer session.Close() //nolint:errcheck // the session has nothing left to lose
 
-				heard.pulse(ctx, session, query, &beat{table: table, writes: writes})
+				heard.pulse(ctx, session, act, about)
 			})
 		}
 	}
@@ -281,11 +274,51 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 	return heard, nil
 }
 
-func (b *beats) pulse(ctx context.Context, session *sql.Conn, query string, about *beat) {
+// prepared opens a session that did its work once.
+func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) (*sql.Conn, *witness, error) {
+	session, err := l.session(ctx, l.Schema)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A wait for a row that nothing can end while this session holds a table is given up soon. The wait goes on in the next try.
+	if err = each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
+		return nil, nil, errors.Join(err, session.Close())
+	}
+
+	act := reader(about.table)
+	if about.writes {
+		act, err = l.writer(ctx, session, about.table, others)
+	}
+
+	if err == nil {
+		_, err = act.act(ctx, session)
+	}
+
+	if err != nil {
+		return nil, nil, errors.Join(err, session.Close())
+	}
+
+	return session, act, nil
+}
+
+func (b *beats) pulse(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
+	var waiting time.Time
+
 	for ctx.Err() == nil {
 		about.from = time.Now()
-		err := touch(context.WithoutCancel(ctx), session, query)
+		gaveUp, err := act.act(context.WithoutCancel(ctx), session)
 		about.to = time.Now()
+
+		// Waits that the server gave up one after the other are one wait.
+		if !waiting.IsZero() {
+			about.from = waiting
+		}
+
+		waiting = time.Time{}
+		if gaveUp {
+			waiting = about.from
+		}
 
 		b.lock.Lock()
 		b.slow = append(b.slow, *about)
@@ -296,7 +329,11 @@ func (b *beats) pulse(ctx context.Context, session *sql.Conn, query string, abou
 			return
 		}
 
-		time.Sleep(betweenBeats)
+		// Work that takes long is done less often, so that the statement gets its turn.
+		select {
+		case <-ctx.Done():
+		case <-time.After(max(betweenBeats, min(longestRest, about.to.Sub(about.from)))):
+		}
 	}
 }
 

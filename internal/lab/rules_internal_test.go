@@ -11,10 +11,16 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
+const (
+	shop      = "shop"
+	kindTable = "table"
+	viewCheap = "cheap"
+)
+
 func TestWarnsForRowsThatAChangeCanRefuse(t *testing.T) {
 	t.Parallel()
 
-	table := sqltext.Name{Schema: "shop", Table: "orders"}
+	table := sqltext.Name{Schema: shop, Table: "orders"}
 	code, note := *columnOf("varchar", "varchar(20)", 20, 0, 0), *columnOf("varchar", "varchar(20)", 20, 0, 0)
 	code.name, note.name, note.nullable = "code", "note", true
 
@@ -67,26 +73,50 @@ func TestWarnsForRowsThatAChangeCanRefuse(t *testing.T) {
 	}
 }
 
-func TestOwnsOnlyWhatItNoted(t *testing.T) {
+func TestTellsWhatIsOfSomebodyElse(t *testing.T) {
 	t.Parallel()
 
-	name := func(schema, table string) sqltext.Name { return sqltext.Name{Schema: schema, Table: table} }
+	orders, work := object{kindTable, shop, "orders"}, object{kindTable, shop, "work"}
+	mine := &owned{schemas: []string{shop}, made: map[object]string{orders: "7", {"view", shop, viewCheap}: one}}
 
-	mine := &owned{schemas: []string{"shop"}}
-	mine.note(name("shop", "orders"), name("other", "orders"))
-
-	for full, want := range map[sqltext.Name]bool{
-		name("shop", "orders"): true, name("shop", "Orders"): false, name("Shop", "orders"): false, name("shop", "work"): false, name("other", "orders"): false,
+	for name, test := range map[string]struct {
+		there map[object]string
+		want  []object
+	}{
+		"nothing else":                 {map[object]string{orders: "7"}, nil},
+		"another one with its name":    {map[object]string{orders: "8"}, []object{orders}},
+		"more":                         {map[object]string{work: "9", orders: "7"}, []object{work}},
+		"a table where the view was":   {map[object]string{{kindTable, shop, viewCheap}: one}, []object{{kindTable, shop, viewCheap}}},
+		"something that has no number": {map[object]string{work: ""}, []object{work}},
 	} {
-		if got := mine.owns(full); got != want {
-			t.Errorf("%s: %t", full, got)
+		if got := mine.strangers(test.there); !slices.Equal(got, test.want) {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
+}
 
-	mine.lower = true
+func TestNamesEveryRightThatIsMissing(t *testing.T) {
+	t.Parallel()
 
-	if !mine.owns(name("Shop", "Orders")) {
-		t.Error("a server that ignores capitals tells them apart")
+	if got := lacking([]string{"GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"}, "SYSTEM_VARIABLES_ADMIN"); got != nil {
+		t.Errorf("root lacks %q", got)
+	}
+
+	some := "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, PROCESS, REFERENCES, INDEX, ALTER, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, TRIGGER ON *.* TO `a`@`%`"
+	if got := lacking([]string{some, "GRANT EVENT ON `shop`.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT", "SUPER", "SYSTEM_VARIABLES_ADMIN"}) {
+		t.Errorf("lacks %q", got)
+	}
+
+	if got := lacking([]string{some, "GRANT SUPER ON *.* TO `a`@`%`", "GRANT AUDIT_ADMIN,SYSTEM_VARIABLES_ADMIN,SHOW_ROUTINE ON *.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT"}) {
+		t.Errorf("dynamic rights: %q", got)
+	}
+
+	if got := lacking([]string{some}); slices.Contains(got, "SYSTEM_VARIABLES_ADMIN") || !slices.Contains(got, "SUPER") {
+		t.Errorf("MariaDB lacks %q", got)
+	}
+
+	if got := lacking([]string{some, "GRANT SUPER, SHOW DATABASES, EVENT, SYSTEM_VARIABLES_ADMIN ON *.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); len(got) > 0 {
+		t.Errorf("lacks %q", got)
 	}
 }
 
@@ -105,11 +135,11 @@ func TestTellsErrorsOfTheServerApart(t *testing.T) {
 		t.Errorf("said %q", got)
 	}
 
-	if err := taken("shop", &mysql.MySQLError{Number: existsAlready}); !errors.Is(err, ErrTaken) {
+	if err := taken(shop, &mysql.MySQLError{Number: existsAlready}); !errors.Is(err, ErrTaken) {
 		t.Errorf("a database that is there: %v", err)
 	}
 
-	if err := taken("shop", missing); errors.Is(err, ErrTaken) || !strings.Contains(err.Error(), "shop") {
+	if err := taken(shop, missing); errors.Is(err, ErrTaken) || !strings.Contains(err.Error(), shop) {
 		t.Errorf("another error: %v", err)
 	}
 }

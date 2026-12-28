@@ -1,0 +1,273 @@
+package lab
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/umpty/lockcost/internal/sqltext"
+)
+
+const (
+	scratch = "lockcost_scratch"
+	one     = "SELECT 1"
+)
+
+// Only one of these servers runs at a time, however many tests wait for it.
+//
+//nolint:gochecknoglobals // all tests share the machine
+var stage = make(chan struct{}, 1)
+
+// contain runs a command of docker, and fails the test when it fails.
+func contain(t *testing.T, arguments ...string) string {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "docker", arguments...).Output()
+	if err != nil {
+		t.Fatalf("docker %s: %v", strings.Join(arguments, " "), err)
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// needsDocker skips a test where no Linux container can run. A worker with Linux always has to run it.
+func needsDocker(t *testing.T) {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "docker", "version", "--format", "{{.Server.Os}}").Output()
+	if err == nil && strings.TrimSpace(string(out)) == "linux" {
+		return
+	}
+
+	if os.Getenv("CI") != "" && runtime.GOOS == "linux" {
+		t.Fatalf("docker is not there: %v", err)
+	}
+
+	t.Skip("no Linux containers here")
+}
+
+func serve(t *testing.T, flags ...string) (db *sql.DB, address string) {
+	t.Helper()
+	needsDocker(t)
+
+	stage <- struct{}{}
+
+	t.Cleanup(func() { <-stage })
+
+	arguments := append([]string{
+		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "1", "--memory", "1g", "--pids-limit", "500",
+		"--env", "MYSQL_ROOT_PASSWORD=lab", "--env", "MYSQL_ROOT_HOST=%", "mysql:8.4.13", "--innodb-buffer-pool-size=128M",
+	}, flags...)
+	name := contain(t, arguments...)
+
+	t.Cleanup(func() {
+		if err := exec.CommandContext(context.WithoutCancel(t.Context()), "docker", "rm", "--force", "--volumes", name).Run(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	address, _, _ = strings.Cut(contain(t, "port", name, "3306/tcp"), "\n")
+
+	db, err := sql.Open("mysql", "root:lab@tcp("+address+")/?interpolateParams=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() }) //nolint:errcheck // nothing more to do
+
+	for began := time.Now(); db.PingContext(t.Context()) != nil; time.Sleep(time.Second) {
+		if time.Since(began) > 3*time.Minute {
+			t.Fatal("the server does not start")
+		}
+	}
+
+	return db, address
+}
+
+func begin(t *testing.T, address string) (*Lab, *Server) {
+	t.Helper()
+
+	server, err := Open(t.Context(), &Options{Server: "mysql://root@" + address, Password: "lab", Progress: func(string) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	laboratory, err := Prepare(t.Context(), server, scratch, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = server.Close(context.WithoutCancel(t.Context())) }) //nolint:errcheck // what is left is the test of others
+
+	return laboratory, server
+}
+
+func exists(t *testing.T, db *sql.DB, query string) bool {
+	t.Helper()
+
+	var found int
+	if err := db.QueryRowContext(t.Context(), query).Scan(&found); err != nil {
+		t.Fatal(err)
+	}
+
+	return found > 0
+}
+
+// Each check has its own test, which comes after the one that looks at everything first, so that it is the check itself
+// that is seen at work. Somebody else makes the thing at the moment between the look and the drop.
+func TestEveryDropChecksWhoseItIs(t *testing.T) {
+	t.Parallel()
+
+	db, address := serve(t)
+	laboratory, _ := begin(t, address)
+
+	if err := laboratory.Load(t.Context(), "CREATE TABLE arch (id INT PRIMARY KEY);\nCREATE VIEW cheap AS SELECT 1 AS id;\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, statement := range []string{"CREATE TABLE lockcost_scratch.intruder (id INT)", "CREATE VIEW lockcost_scratch.rival AS SELECT 2 AS id"} {
+		if _, err := db.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := laboratory.clear(t.Context(), nil); !errors.Is(err, ErrForeign) {
+		t.Errorf("clear: %v", err)
+	}
+
+	if !exists(t, db, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'lockcost_scratch' AND table_name = 'intruder'") {
+		t.Error("clear dropped the table of somebody else")
+	}
+
+	if err := laboratory.show(t.Context(), nil); !errors.Is(err, ErrForeign) {
+		t.Errorf("show: %v", err)
+	}
+
+	if !exists(t, db, "SELECT COUNT(*) FROM information_schema.views WHERE table_schema = 'lockcost_scratch' AND table_name = 'rival'") {
+		t.Error("show dropped the view of somebody else")
+	}
+}
+
+func TestRefusesWhatNamesAnotherDatabase(t *testing.T) {
+	t.Parallel()
+
+	db, address := serve(t)
+	_, server := begin(t, address)
+
+	if _, err := db.ExecContext(t.Context(), "CREATE DATABASE colleague"); err != nil {
+		t.Fatal(err)
+	}
+
+	for text, want := range map[string]error{
+		"DROP TABLE colleague.work":                   ErrTaken,
+		"UPDATE lockcost_scratch.a JOIN colleague.b":  ErrTaken,
+		"DROP TABLE mysql.user":                       ErrSystem,
+		"DROP TABLE lockcost_scratch.arch":            nil,
+		"DROP TABLE nowhere.arch":                     nil,
+		one:                                           nil,
+		"ALTER TABLE `colleague`.`work` ADD x INT":    ErrTaken,
+		"CREATE TABLE lockcost.copy LIKE colleague.w": ErrTaken,
+	} {
+		statement, err := sqltext.One(text, 1, server.Dialect)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+
+		if got := server.allowed(t.Context(), statement); !errors.Is(got, want) || want == nil && got != nil {
+			t.Errorf("%s: %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestSaysWhoGivesNumbersOneAtATime(t *testing.T) {
+	t.Parallel()
+
+	for flags, want := range map[string]bool{"--innodb-autoinc-lock-mode=2": false, "--innodb-autoinc-lock-mode=1": true, "--innodb-autoinc-lock-mode=0": true} {
+		t.Run(flags, func(t *testing.T) {
+			t.Parallel()
+
+			_, address := serve(t, flags)
+
+			laboratory, _ := begin(t, address)
+			if err := laboratory.Load(t.Context(), "CREATE TABLE counted (id INT AUTO_INCREMENT PRIMARY KEY);\nCREATE TABLE plain (id INT PRIMARY KEY);\n"); err != nil {
+				t.Fatal(err)
+			}
+
+			for table, expected := range map[string]bool{"counted": want, "plain": false} {
+				got, err := laboratory.GivesNumbersAlone(t.Context(), sqltext.Name{Schema: scratch, Table: table})
+				if err != nil || got != expected {
+					t.Errorf("%s: %t, %v, want %t", table, got, err, expected)
+				}
+			}
+		})
+	}
+}
+
+// Somebody else wants to drop a table that a transaction of this run holds on purpose. Every later look at the tables queues
+// behind that, and the transaction ends only when the run does. So a look has to give up.
+func TestDoesNotHangBehindAChangeOfSomebodyElse(t *testing.T) {
+	t.Parallel()
+
+	db, address := serve(t)
+	laboratory, server := begin(t, address)
+
+	if err := laboratory.Load(t.Context(), "CREATE TABLE settings (id INT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+
+	holder := hold(t, db)
+
+	dropped := make(chan error, 1)
+
+	go func() {
+		_, err := db.ExecContext(context.WithoutCancel(t.Context()), "DROP TABLE lockcost_scratch.settings")
+		dropped <- err
+	}()
+
+	for began := time.Now(); !exists(t, db, "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'DROP TABLE lockcost_scratch.settings'"); time.Sleep(100 * time.Millisecond) {
+		if time.Since(began) > time.Minute {
+			t.Fatal("the change of somebody else does not wait")
+		}
+	}
+
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer stop()
+
+	if _, err := server.objects(ctx); err == nil || ctx.Err() != nil {
+		t.Errorf("a look behind the change of somebody else: %v, %v", err, ctx.Err())
+	}
+
+	if _, err := holder.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-dropped; err != nil {
+		t.Errorf("the change of somebody else: %v", err)
+	}
+}
+
+// hold opens a transaction that has read the table of settings, as a witness of this run does.
+func hold(t *testing.T, db *sql.DB) *sql.Conn {
+	t.Helper()
+
+	holder, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = holder.Close() }) //nolint:errcheck // nothing more to do
+
+	for _, statement := range []string{"START TRANSACTION", "SELECT * FROM lockcost_scratch.settings LIMIT 1"} {
+		if _, err := holder.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return holder
+}

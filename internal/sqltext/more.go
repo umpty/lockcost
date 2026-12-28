@@ -186,7 +186,62 @@ func (s Statement) Away() bool {
 // Alters reports whether a statement that was not understood can leave other tables behind than there were.
 func (s Statement) Alters() bool {
 	return s.tokens[0].is("CREATE", "ALTER", "DROP", "LOAD", "RENAME", "TRUNCATE") && !slices.ContainsFunc(s.tokens[:min(len(s.tokens), definer)],
-		func(t token) bool { return t.is("USER", "ROLE", "EVENT", "SERVER") })
+		func(t token) bool { return t.is("USER", "ROLE", "SERVER", "PREPARE") })
+}
+
+// Blinds reports whether a statement that was not understood can change anything, so that nothing behind it can be judged.
+func (s Statement) Blinds() bool {
+	if s.Read().Kind != Unknown || s.tokens[0].is("CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE") {
+		return false
+	}
+
+	reader := cursor{tokens: s.tokens}
+
+	switch {
+	case reader.take("FLUSH"):
+		return reader.has("LOCK", "EXPORT")
+	case reader.take("ANALYZE"):
+		return !reader.peek(0).is("TABLE", "TABLES", "LOCAL", "NO_WRITE_TO_BINLOG")
+	default:
+		return !reader.take("GRANT", "REVOKE", "CHECK", "CHECKSUM", "DEALLOCATE", "KILL", "HELP", "UNLOCK", "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+	}
+}
+
+// Locks and Unlocks report whether a statement keeps whole tables from others until it is told to stop.
+func (s Statement) Locks() bool {
+	return s.tokens[0].is("LOCK") || s.tokens[0].is("FLUSH") && slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("LOCK", "EXPORT") })
+}
+
+// Unlocks is the end of what Locks reports.
+func (s Statement) Unlocks() bool { return s.tokens[0].is("UNLOCK") }
+
+// Schedules reports whether a statement makes the server do something by itself later.
+func (s Statement) Schedules() bool {
+	return s.tokens[0].is("CREATE", "ALTER") && slices.ContainsFunc(s.tokens[:min(len(s.tokens), definer)], func(t token) bool { return t.is("EVENT") })
+}
+
+// Queries reports whether a statement is a query, which can call a function that does more than read.
+func (s Statement) Queries() bool { return s.tokens[0].is("SELECT", "WITH", "DO") }
+
+// Calls returns the procedures that a statement or the body of a trigger calls.
+func (s Statement) Calls() []string {
+	var names []string
+
+	for i, t := range s.tokens {
+		if t.is("CALL") {
+			reader := cursor{tokens: s.tokens, at: i + 1}
+			for _, called := range reader.names(1) {
+				names = append(names, called.Table)
+			}
+		}
+	}
+
+	return names
+}
+
+// Composes reports whether a body runs statements that it puts together itself, so that nobody can tell what they reach.
+func (s Statement) Composes() bool {
+	return slices.ContainsFunc(s.tokens, func(t token) bool { return t.is("PREPARE", "EXECUTE") })
 }
 
 // Dropped returns what a statement removes when it removes a procedure or a function, with the word for it.

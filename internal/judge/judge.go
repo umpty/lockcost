@@ -33,7 +33,10 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 		return answer, err
 	}
 
-	err := j.answer(ctx, &answer)
+	err := j.draw(ctx)
+	if err == nil {
+		err = j.answer(ctx, &answer)
+	}
 
 	if ctx.Err() != nil {
 		return answer, fmt.Errorf("judge line %d: %w", statement.Line, ctx.Err())
@@ -61,6 +64,7 @@ func (j *Judge) answer(ctx context.Context, answer *Answer) error {
 
 	if err := j.doubted(statement); err != nil {
 		j.doubts = append(j.doubts, statement)
+		j.unseen(statement)
 
 		return err
 	}
@@ -71,7 +75,9 @@ func (j *Judge) answer(ctx context.Context, answer *Answer) error {
 			j.doubts = append(j.doubts, statement)
 		}
 
-		return errKind
+		j.unseen(statement)
+
+		return errors.Join(errKind, j.functions(ctx, statement))
 	case sqltext.Insert:
 		return j.insert(ctx, answer, &change)
 	case sqltext.Write:
@@ -83,11 +89,32 @@ func (j *Judge) answer(ctx context.Context, answer *Answer) error {
 	}
 }
 
+// unseen remembers a statement that is not carried out here and does more than change the tables that it names.
+func (j *Judge) unseen(statement sqltext.Statement) {
+	switch {
+	case statement.Unlocks():
+		j.locked = nil
+	case statement.Locks():
+		j.locked = &statement
+	case statement.Blinds():
+		j.blind = &statement
+	case statement.Schedules():
+		j.events = append(j.events, statement)
+	}
+}
+
 // aside carries out what touches no table but can matter for the statements behind it.
 func (j *Judge) aside(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) error {
 	switch change.Kind { //nolint:exhaustive // a query and a transaction leave nothing behind
 	case sqltext.Session:
-		return j.lab.Session(ctx, statement.Text) //nolint:wrapcheck // the server says it
+		err := j.lab.Session(ctx, statement.Text)
+		if err != nil {
+			j.blind = &statement
+		}
+
+		return err //nolint:wrapcheck // the server says it
+	case sqltext.Read:
+		return j.functions(ctx, statement)
 	case sqltext.Use:
 		return j.use(ctx, statement, change.Targets[0].Table)
 	case sqltext.Routine:
@@ -131,9 +158,11 @@ func (j *Judge) insert(ctx context.Context, answer *Answer, change *sqltext.Chan
 		return err
 	}
 
-	refused, err := j.lab.Try(ctx, work.text)
+	defer j.blur(work)
+
+	refused, err := j.tried(ctx, answer, work)
 	if err != nil {
-		return err //nolint:wrapcheck // the lab says what it did
+		return err
 	}
 
 	// What depends on the rows of production is not seen on tables without any.
@@ -158,6 +187,22 @@ func (j *Judge) insert(ctx context.Context, answer *Answer, change *sqltext.Chan
 	j.inserts[answer.Statement.Prefix()] = *answer
 
 	return nil
+}
+
+// tried runs a write on the made-up rows. The server may refuse it, and then it says why.
+func (j *Judge) tried(ctx context.Context, answer *Answer, work *writing) (refused, err error) {
+	refused, err = j.lab.Try(ctx, work.text)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if lab.Unheard(refused) {
+		j.blind = &answer.Statement
+
+		return nil, errCalls
+	}
+
+	return refused, nil //nolint:wrapcheck // the server says why it refused
 }
 
 // alone makes sure that a statement reaches nothing large beside the tables that it names.
@@ -185,6 +230,8 @@ type subject struct {
 	targets []sqltext.Name
 	// around are the tables that foreign keys tie to the targets before or after the change.
 	around []sqltext.Name
+	// far are those of them that only a trigger or a cascade leads from. They need no more than a few rows.
+	far    []sqltext.Name
 	before map[sqltext.Name]*lab.Shape
 	after  map[sqltext.Name]*lab.Shape
 	kept   *lab.Snapshot
@@ -286,6 +333,11 @@ func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *s
 		return about, err //nolint:wrapcheck // the lab says what it did
 	}
 
+	err = j.surround(ctx, about)
+	if err != nil {
+		return about, err
+	}
+
 	if about.kept, err = j.lab.Snapshot(ctx, about.all()); err != nil {
 		return about, err //nolint:wrapcheck // the lab says what it did
 	}
@@ -306,6 +358,27 @@ func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *s
 	}
 
 	return about, err
+}
+
+// surround adds the tables whose changes come to the targets by a trigger or a cascade. They stand still with them.
+func (j *Judge) surround(ctx context.Context, about *subject) error {
+	same := make([]sqltext.Name, 0, len(about.targets))
+	for _, target := range about.targets {
+		same = append(same, j.lab.Same(target))
+	}
+
+	for _, name := range j.graph.before(same) {
+		found, err := j.lab.Find(ctx, name)
+		if err != nil {
+			return err //nolint:wrapcheck // the lab says what it did
+		}
+
+		if found.Exists && !found.View && !slices.Contains(about.all(), found.Name) {
+			about.around, about.far = append(about.around, found.Name), append(about.far, found.Name)
+		}
+	}
+
+	return nil
 }
 
 // aim finds the tables that the statement names, and gives them the state they have in production.
@@ -349,10 +422,6 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 func (j *Judge) like(ctx context.Context, found lab.Found) error {
 	if !found.Exists {
 		return nil
-	}
-
-	if !j.lab.Mine(found.Name) {
-		return fmt.Errorf("%w: %s appeared, and lockcost did not make it", lab.ErrForeign, found.Name)
 	}
 
 	if found.View {

@@ -21,6 +21,14 @@ type state struct {
 	doubts []sqltext.Statement
 	// lost is the USE that failed, after which it is not known what a name without a database means.
 	lost *sqltext.Statement
+	// blind is a statement that could have changed anything and was not carried out, and locked one that keeps others from
+	// whole tables until it is taken back.
+	blind  *sqltext.Statement
+	locked *sqltext.Statement
+	// events are what the server does by itself from now on.
+	events []sqltext.Statement
+	// graph tells what leads to which table.
+	graph *graph
 	// inserts are the beginnings of INSERT statements that the server took.
 	inserts map[string]Answer
 }
@@ -53,7 +61,12 @@ func (j *Judge) begin(ctx context.Context) error {
 	return nil
 }
 
-func (j *Judge) isFresh(name sqltext.Name) bool { return slices.Contains(j.fresh, j.lab.Same(name)) }
+// isFresh reports whether nobody can wait for a table: the migration made it, and nothing in use leads to it.
+func (j *Judge) isFresh(name sqltext.Name) bool {
+	same := j.lab.Same(name)
+
+	return slices.Contains(j.fresh, same) && (j.graph == nil || !j.graph.reached[same])
+}
 
 func (j *Judge) isLive(name sqltext.Name) bool { return !j.isFresh(name) }
 
@@ -64,13 +77,20 @@ func (j *Judge) live(names []sqltext.Name) []sqltext.Name {
 // doubt explains why a statement cannot be judged after what came before it.
 func (j *Judge) doubted(statement sqltext.Statement) error {
 	change := statement.Read()
+	aside := slices.Contains([]sqltext.Kind{sqltext.Use, sqltext.Session, sqltext.Transaction, sqltext.Read}, change.Kind)
 
-	if j.lost != nil && change.Kind != sqltext.Use && change.Kind != sqltext.Session && change.Kind != sqltext.Transaction {
+	for _, unseen := range []*sqltext.Statement{j.blind, j.locked} {
+		if unseen != nil && !aside && !statement.Unlocks() {
+			return fmt.Errorf("%w: line %d can change or lock anything and was not carried out here, so nothing behind it can be judged", errBefore, unseen.Line)
+		}
+	}
+
+	if j.lost != nil && !aside {
 		return fmt.Errorf("%w: line %d did not work, so it is not known which database this is about", errBefore, j.lost.Line)
 	}
 
 	for _, doubt := range j.doubts {
-		if name, shared := shares(doubt, statement, &change); shared {
+		if name, shared := j.shares(doubt, statement, &change); shared {
 			return fmt.Errorf("%w: line %d is also about %s and was not carried out here", errBefore, doubt.Line, name)
 		}
 	}
@@ -79,15 +99,22 @@ func (j *Judge) doubted(statement sqltext.Statement) error {
 }
 
 // shares looks for a table that both statements are about.
-func shares(doubt, statement sqltext.Statement, change *sqltext.Change) (string, bool) {
+func (j *Judge) shares(doubt, statement sqltext.Statement, change *sqltext.Change) (string, bool) {
 	for _, name := range slices.Concat(change.Targets, change.Others) {
 		if doubt.Mentions(name.Table) {
 			return name.Table, true
 		}
 	}
 
-	if change.Kind != sqltext.Write && change.Kind != sqltext.CreateTable {
+	if change.Kind != sqltext.Write && change.Kind != sqltext.Insert && change.Kind != sqltext.CreateTable {
 		return "", false
+	}
+
+	// A write names its tables anywhere in it.
+	for _, name := range slices.Concat(j.lived, j.fresh) {
+		if statement.Mentions(name.Table) && doubt.Mentions(name.Table) {
+			return name.Table, true
+		}
 	}
 
 	made := doubt.Creates()
