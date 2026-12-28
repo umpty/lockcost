@@ -46,6 +46,11 @@ type holder struct {
 // Holders runs a statement while a transaction is open on each of the tables, and ends each one
 // when the statement turns out to wait for it.
 func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Name, use Use) (waits []Wait, refused, err error) {
+	read, err := l.permit(ctx, statement)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	holders, err := l.hold(ctx, tables, use)
 
 	defer func() { err = errors.Join(err, releaseAll(ctx, holders)) }()
@@ -54,14 +59,21 @@ func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Na
 		return nil, nil, err
 	}
 
+	waits, refused, holders, err = l.outlast(ctx, read, holders, use)
+
+	return waits, refused, err
+}
+
+// outlast runs the statement and lets go of the tables one after the other, each when the statement waits for it.
+func (l *Lab) outlast(ctx context.Context, read sqltext.Statement, holders []holder, use Use) (waits []Wait, refused error, left []holder, err error) { //nolint:revive // the holders that are left have to be released by the caller
 	done := make(chan error, 1)
 
-	go func() { done <- l.attempt(ctx, statement) }()
+	go func() { done <- l.attempt(ctx, read) }()
 
 	for moved := time.Now(); ; {
 		select {
 		case refused := <-done:
-			return waits, refused, ctx.Err()
+			return waits, refused, holders, ctx.Err()
 		case <-time.After(poll):
 		}
 
@@ -75,7 +87,7 @@ func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Na
 		if err != nil {
 			l.interrupt(ctx, done)
 
-			return waits, nil, err
+			return waits, nil, holders, err
 		}
 
 		if len(released) > 0 {
@@ -84,8 +96,8 @@ func (l *Lab) Holders(ctx context.Context, statement string, tables []sqltext.Na
 	}
 }
 
-func (l *Lab) attempt(ctx context.Context, statement string) error {
-	_, err := l.move(ctx, statement)
+func (l *Lab) attempt(ctx context.Context, read sqltext.Statement) error {
+	_, err := l.carry(ctx, read)
 
 	return err
 }

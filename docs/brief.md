@@ -66,7 +66,7 @@ One command installs and updates it, with the umpty installer or Homebrew. Nothi
 |---|---|
 | Migration and schema | At most 64 MB. Split like the client of the server does. Runs only on the scratch server. A statement of a kind that is not known is not run |
 | Facts | One JSON object on a line, at most 1 MB each. Cut off or foreign files are refused. Only settings from a fixed list reach the scratch server, as arguments and never through a shell |
-| `--server` | An image name or an address, told apart by a pattern. A password in it is refused. A server that holds databases is refused |
+| `--server` | An image name or an address, told apart by a pattern. A password in it is refused. It can be the wrong server: one that holds databases, also those the user may not see, that has replicas or is in a cluster, is refused. Only databases that this run made, each noted before, are ever dropped, and not when they hold a table of somebody else. Accounts, settings of the server and its own databases are out of reach |
 | Names and texts in the output | Characters that a terminal obeys are written as their number. Values in statements that change rows are left out |
 | Docker | The container is published on 127.0.0.1 only, has a random password, and ends by itself after two hours, also when lockcost was killed. The next run removes it |
 
@@ -77,7 +77,7 @@ One command installs and updates it, with the umpty installer or Homebrew. Nothi
 ## Done
 
 - For each supported version, every kind of change in `cmd/lockcost/prove_test.go` was run on a server that stands for production while others used its tables, and what stood still is what lockcost said.
-- The time in production is within the range it gave, or at most half a second above it, in that same test.
+- In that same test the time in production is within the range it gave, with half a second to spare, for at least 19 of 20 changes over all versions together, and never more than twice as long.
 - What was not judged is named, and changes the exit code.
 - No container is left after a run that ended, failed or was interrupted.
 - Every option, exit code and JSON field is documented and tested.

@@ -47,6 +47,10 @@ type Lab struct {
 	numbered int64
 	// buffer is what the memory for tables was last set to.
 	buffer int64
+	// place is the database that a schema is in while it is loaded.
+	place string
+	// Loaded says that a schema was given.
+	Loaded bool
 }
 
 // Prepare makes a database on the server and opens the session that migrates.
@@ -135,6 +139,8 @@ func (l *Lab) Load(ctx context.Context, dump string) error {
 		}
 	}
 
+	l.Loaded, l.place = len(statements) > 0, ""
+
 	if err := l.loose(ctx); err != nil {
 		return err
 	}
@@ -146,15 +152,7 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 	change := statement.Read()
 
 	if schema, creates := statement.CreatesDatabase(); creates {
-		if sqltext.System(schema) {
-			return ErrSystem
-		}
-
-		if !slices.Contains(l.created, schema) {
-			l.created = append(l.created, schema)
-		}
-
-		return each(ctx, l.admin, "CREATE DATABASE IF NOT EXISTS "+sqltext.Quote(schema))
+		return l.create(ctx, schema)
 	}
 
 	if slices.Contains([]sqltext.Kind{sqltext.Insert, sqltext.Write, sqltext.Transaction, sqltext.Read, sqltext.Optimize}, change.Kind) ||
@@ -164,19 +162,49 @@ func (l *Lab) build(ctx context.Context, statement sqltext.Statement) error {
 
 	if statement.System() {
 		// A dump can hold routines for the administration. No change of a table needs them.
-		if statement.Routine() {
+		if change.Kind == sqltext.Routine {
 			return nil
 		}
 
 		return ErrSystem
 	}
 
-	return each(ctx, l.admin, statement.Text)
+	if err := l.allowed(ctx, statement); err != nil {
+		return err
+	}
+
+	l.announce(statement)
+
+	if err := each(ctx, l.admin, statement.Text); err != nil {
+		return err
+	}
+
+	if change.Kind == sqltext.Use {
+		l.place = change.Targets[0].Table
+	}
+
+	return nil
+}
+
+// announce notes what a statement is about to make.
+func (l *Lab) announce(statement sqltext.Statement) {
+	for _, name := range statement.Makes() {
+		if name.Schema == "" && l.place != "" {
+			name.Schema = l.place
+		}
+
+		l.note(l.Full(name))
+	}
 }
 
 // Session runs a statement in the session that migrates, such as a setting.
 func (l *Lab) Session(ctx context.Context, statement string) error {
-	return each(ctx, l.mover, statement)
+	if err := each(ctx, l.mover, statement); err != nil {
+		return err
+	}
+
+	// On the scratch server only lockcost itself holds the tables, and it lets go when it saw enough.
+	return each(ctx, l.mover, "SET SESSION lock_wait_timeout = 3600", "SET SESSION innodb_lock_wait_timeout = 3600", "SET SESSION autocommit = 1")
 }
 
 // Use changes the database for names without one.
@@ -198,6 +226,12 @@ func (l *Lab) Full(name sqltext.Name) sqltext.Name {
 
 	return name
 }
+
+// Same is the name in the form in which two of them can be compared.
+func (l *Lab) Same(name sqltext.Name) sqltext.Name { return l.name(l.Full(name)) }
+
+// Mine reports whether this run made the table or view.
+func (l *Lab) Mine(name sqltext.Name) bool { return l.owns(name) }
 
 // Tables lists the tables that are there now.
 func (l *Lab) Tables(ctx context.Context) ([]sqltext.Name, error) {
@@ -282,7 +316,7 @@ func (l *Lab) names(ctx context.Context, query string, arguments ...any) ([]sqlt
 			return nil, fmt.Errorf("ask the scratch server: %w", err)
 		}
 
-		if !slices.Contains([]string{system, "information_schema", "performance_schema", "sys", helperSchema}, found.Schema) {
+		if l.ownsSchema(found.Schema) && found.Schema != helperSchema {
 			names = append(names, found)
 		}
 	}

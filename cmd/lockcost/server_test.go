@@ -29,6 +29,8 @@ const (
 	moment       = "moment"
 	free         = "free"
 	unjudged     = "not judged"
+	fails        = "fails"
+	ordersTable  = "orders"
 	password     = "LOCKCOST_PASSWORD=lab"
 	setting      = "--env"
 	useShop      = "USE shop"
@@ -137,7 +139,7 @@ func TestJudgesAMigration(t *testing.T) {
 				verdicts = append(verdicts, document.Statements[i].Verdict)
 			}
 
-			want := []string{free, moment, test.large, online, test.posts, online, free, free, waits, moment, "fails", unjudged, moment, moment}
+			want := []string{free, moment, test.large, online, test.posts, online, free, free, waits, moment, fails, unjudged, moment, moment}
 			if !slices.Equal(verdicts, want) {
 				t.Fatalf("got  %q\nwant %q", verdicts, want)
 			}
@@ -159,7 +161,7 @@ func TestJudgesAMigration(t *testing.T) {
 func largeCopy(t *testing.T, answer *answered) {
 	t.Helper()
 
-	if !slices.Equal(answer.Stopped, []string{"orders"}) || !answer.Finding || answer.Guard != "" {
+	if !slices.Equal(answer.Stopped, []string{ordersTable}) || !answer.Finding || answer.Guard != "" {
 		t.Errorf("a large copy = %+v", answer)
 	}
 
@@ -175,9 +177,17 @@ func nothingLeft(t *testing.T) {
 	turn.Lock()
 	defer turn.Unlock()
 
-	if left := docker(t, "ps", "--all", "--quiet", "--filter", "label=org.umpty.lockcost"); left != "" {
-		t.Errorf("containers are left: %s", left)
+	left := ""
+
+	// Docker can list a container for a moment while it takes it away.
+	for started := time.Now(); time.Since(started) < 10*time.Second; time.Sleep(200 * time.Millisecond) {
+		left = docker(t, "ps", "--all", "--format", "{{.ID}} {{.Names}} {{.Status}}", "--filter", "label=org.umpty.lockcost")
+		if left == "" {
+			return
+		}
 	}
+
+	t.Errorf("containers are left: %s", left)
 }
 
 func TestFollowsTheSettingsOfProduction(t *testing.T) {
@@ -354,6 +364,8 @@ type answered struct {
 	Waits   []waiting `json:"waits"`
 	Seconds *seconds  `json:"seconds"`
 	Notes   []noted   `json:"notes"`
+
+	Unmeasured string `json:"unmeasured"`
 }
 
 type named struct {
@@ -364,6 +376,9 @@ type answers struct {
 	Server     named      `json:"server"`
 	Statements []answered `json:"statements"`
 }
+
+//nolint:gochecknoglobals // all tests share the machine
+var stage = make(chan struct{}, 1)
 
 type production struct {
 	name    string
@@ -394,8 +409,18 @@ func docker(t *testing.T, arguments ...string) string {
 func produce(t *testing.T, image string, flags ...string) *production {
 	t.Helper()
 
+	// Next to the scratch server of the program there is only one more at a time, however many tests wait.
+	stage <- struct{}{}
+
+	t.Cleanup(func() { <-stage })
+
+	processors := "1"
+	if os.Getenv("CI") != "" {
+		processors = "2"
+	}
+
 	arguments := []string{
-		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g",
+		"run", "--detach", "--label", "org.umpty.lockcost.test", "--publish", "127.0.0.1::3306", "--cpus", processors, "--memory", "1g", "--pids-limit", "500",
 		setting, "MYSQL_ROOT_PASSWORD=lab", setting, "MARIADB_ROOT_PASSWORD=lab", setting, "MYSQL_ROOT_HOST=%",
 		"--entrypoint", "sh", image, "-c", `exec timeout 3600 "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
 	}

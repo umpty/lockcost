@@ -29,6 +29,7 @@ var (
 	errNoServer  = errors.New("name the server of production: --server mysql:8.4.13, or --facts with the answers of production")
 	errTooLarge  = errors.New("larger than 64 MB: a schema is made without rows, with --no-data")
 	errVersions  = errors.New("the versions differ, and with them the answers")
+	errSettings  = errors.New("the settings differ, and with them the answers")
 	errTwice     = errors.New("only one of the inputs can be -")
 	errColor     = errors.New("--color takes auto, always or never")
 	errLimit     = errors.New("--limit cannot be negative")
@@ -97,7 +98,7 @@ The scratch server is a container that lockcost starts and removes, or an empty 
 	flags.StringVar(&chosen.schema, "schema", "", "file with the tables before the migration, from mysqldump --no-data --skip-lock-tables")
 	flags.StringVar(&chosen.facts, "facts", "", "file with what production answered to lockcost questions")
 	flags.DurationVar(&chosen.limit, "limit", usualLimit, "how long a table may be locked before it is a finding")
-	flags.BoolVar(&chosen.another, "other-version", false, "go on when the scratch server has another version than production")
+	flags.BoolVar(&chosen.another, "other-version", false, "go on when the scratch server has another version than production, or other settings")
 	flags.BoolVar(&chosen.json, "json", false, "write one JSON document")
 	flags.BoolVar(&chosen.quiet, "quiet", false, "write no progress")
 	flags.StringVar(&chosen.color, "color", "auto", "auto, always or never")
@@ -146,8 +147,8 @@ func (s *settings) valid(migration string) error {
 	return nil
 }
 
-func check(ctx context.Context, chosen *settings, migration string) (err error) {
-	err = chosen.valid(migration)
+func check(ctx context.Context, chosen *settings, migration string) error {
+	err := chosen.valid(migration)
 	if err != nil {
 		return err
 	}
@@ -167,23 +168,36 @@ func check(ctx context.Context, chosen *settings, migration string) (err error) 
 		return err
 	}
 
-	server, err := lab.Open(ctx, options)
-	if err != nil {
-		if errors.Is(err, lab.ErrServer) || errors.Is(err, lab.ErrPassword) {
-			return usageError{err}
-		}
+	server, err := lab.Open(ctx, &options)
+	if errors.Is(err, lab.ErrServer) || errors.Is(err, lab.ErrPassword) {
+		return usageError{err}
+	}
 
+	if err != nil {
 		return err //nolint:wrapcheck // the lab says what it did
 	}
 
-	defer func() { err = errors.Join(err, server.Close(ctx)) }()
+	err = chosen.report(ctx, server, known, given)
 
-	found, err := chosen.judge(ctx, server, known, given)
+	// Something that is left on a server has to be known, also when the exit code would only tell about findings.
+	if left := server.Close(ctx); left != nil {
+		if _, only := errors.AsType[result](err); only {
+			err = nil
+		}
+
+		err = errors.Join(err, left)
+	}
+
+	return err
+}
+
+func (s *settings) report(ctx context.Context, server *lab.Server, known *facts.Facts, given input) error {
+	found, err := s.judge(ctx, server, known, given)
 	if err != nil {
 		return err
 	}
 
-	return chosen.write(found)
+	return s.write(found)
 }
 
 // input is what the files hold.
@@ -232,6 +246,7 @@ func (s *settings) options(known *facts.Facts) (lab.Options, error) {
 	}
 
 	options.Settings = known.ServerSettings()
+	options.Charset, options.Collation = options.Settings["character_set_server"], options.Settings["collation_server"]
 
 	if options.Server == "" {
 		image, err := known.Image()
@@ -267,13 +282,9 @@ func (s *settings) judge(ctx context.Context, server *lab.Server, known *facts.F
 		name, hidden = known.Schema, known.Hidden()
 	}
 
-	statements, err := sqltext.Split(given.migration, server.Dialect)
+	statements, err := given.statements(server.Dialect)
 	if err != nil {
-		return nil, fmt.Errorf("read the migration: %w", err)
-	}
-
-	if len(statements) == 0 {
-		return nil, errNoMigrate
+		return nil, err
 	}
 
 	laboratory, err := lab.Prepare(ctx, server, name, hidden)
@@ -286,9 +297,43 @@ func (s *settings) judge(ctx context.Context, server *lab.Server, known *facts.F
 		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
+	if known != nil {
+		found.Different, err = s.adopt(ctx, laboratory, known)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	found.Answers, err = s.answers(ctx, judge.New(laboratory, known), statements)
 
 	return found, err
+}
+
+func (i *input) statements(dialect sqltext.Dialect) ([]sqltext.Statement, error) {
+	statements, err := sqltext.Split(i.migration, dialect)
+	if err != nil {
+		return nil, fmt.Errorf("read the migration: %w", err)
+	}
+
+	if len(statements) == 0 {
+		return nil, errNoMigrate
+	}
+
+	return statements, nil
+}
+
+// adopt gives the scratch server the settings of production, and refuses it when it cannot have those that decide.
+func (s *settings) adopt(ctx context.Context, laboratory *lab.Lab, known *facts.Facts) ([]string, error) {
+	different, err := laboratory.Adopt(ctx, known.ServerSettings())
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the lab says what it did
+	}
+
+	if len(different) > 0 && !s.another {
+		return nil, fmt.Errorf("%w: %s. Leave --server out, change it, or add --other-version", errSettings, strings.Join(different, ", "))
+	}
+
+	return different, nil
 }
 
 func (s *settings) answers(ctx context.Context, by *judge.Judge, statements []sqltext.Statement) ([]judge.Answer, error) {

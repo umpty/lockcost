@@ -14,58 +14,169 @@ import (
 
 // Judge answers for the statements of one migration, each on the tables as the last one left them.
 type Judge struct {
+	state
+
 	lab   *lab.Lab
 	facts *facts.Facts
-	// fresh are the tables that the migration made itself, which nobody else uses yet.
-	fresh []sqltext.Name
 }
 
 // New returns a judge. The facts are nil when production was not asked.
 func New(laboratory *lab.Lab, known *facts.Facts) *Judge {
-	return &Judge{lab: laboratory, facts: known}
+	return &Judge{lab: laboratory, facts: known, inserts: map[string]Answer{}}
 }
 
 // Statement answers for the next statement and then carries it out on the scratch server.
 func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Answer, error) {
 	answer := Answer{Statement: statement, Verdict: Free}
 
-	if statement.System() {
-		answer.Verdict = Unjudged
-		answer.Reason = "it names a database of the server itself, so lockcost did not run it"
-
-		return answer, nil
+	if err := j.begin(ctx); err != nil {
+		return answer, err
 	}
 
-	change := statement.Read()
-
-	var err error
-
-	switch change.Kind { //nolint:exhaustive // all others change a table
-	case sqltext.Unknown:
-		answer.Verdict = Unjudged
-		answer.Reason = "lockcost does not know this kind of statement and did not run it"
-	case sqltext.Session:
-		err = j.lab.Session(ctx, statement.Text)
-	case sqltext.Use:
-		err = j.lab.Use(ctx, change.Targets[0].Table)
-	case sqltext.Read, sqltext.Transaction, sqltext.Insert:
-	case sqltext.Write:
-		err = j.write(ctx, &answer, change)
-	default:
-		err = j.change(ctx, &answer, change)
-	}
+	err := j.answer(ctx, &answer)
 
 	if ctx.Err() != nil {
 		return answer, fmt.Errorf("judge line %d: %w", statement.Line, ctx.Err())
 	}
 
+	// Somebody else came to the server. There is nothing to be found out there any more, and much to be broken.
+	if errors.Is(err, lab.ErrForeign) {
+		return answer, fmt.Errorf("line %d: %w", statement.Line, err)
+	}
+
 	if err != nil {
-		answer.Verdict = Unjudged
-		answer.Reason = statement.Hide(err.Error())
+		answer = Answer{Statement: statement, Verdict: Unjudged, Reason: statement.Hide(err.Error())}
 	}
 
 	return answer, nil
 }
+
+func (j *Judge) answer(ctx context.Context, answer *Answer) error {
+	statement := answer.Statement
+	change := statement.Read()
+
+	if statement.System() {
+		return errSystem
+	}
+
+	if err := j.doubted(statement); err != nil {
+		j.doubts = append(j.doubts, statement)
+
+		return err
+	}
+
+	switch change.Kind { //nolint:exhaustive // all others are about one table after the other
+	case sqltext.Unknown:
+		if statement.Alters() {
+			j.doubts = append(j.doubts, statement)
+		}
+
+		return errKind
+	case sqltext.Insert:
+		return j.insert(ctx, answer, &change)
+	case sqltext.Write:
+		return j.write(ctx, answer, &change)
+	case sqltext.Session, sqltext.Use, sqltext.Read, sqltext.Transaction, sqltext.Routine:
+		return j.aside(ctx, statement, &change)
+	default:
+		return j.change(ctx, answer, &change)
+	}
+}
+
+// aside carries out what touches no table but can matter for the statements behind it.
+func (j *Judge) aside(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) error {
+	switch change.Kind { //nolint:exhaustive // a query and a transaction leave nothing behind
+	case sqltext.Session:
+		return j.lab.Session(ctx, statement.Text) //nolint:wrapcheck // the server says it
+	case sqltext.Use:
+		return j.use(ctx, statement, change.Targets[0].Table)
+	case sqltext.Routine:
+		clear(j.inserts)
+
+		return j.lab.Routine(ctx, statement) //nolint:wrapcheck // the server says it
+	default:
+		return nil
+	}
+}
+
+var (
+	errSystem = errors.New("it names a database of the server itself, so lockcost did not run it")
+	errKind   = errors.New("lockcost does not know this kind of statement and did not run it")
+	errAbsent = errors.New("it is about nothing that is known, because no --schema was given")
+)
+
+func (j *Judge) use(ctx context.Context, statement sqltext.Statement, schema string) error {
+	if err := j.lab.Use(ctx, schema); err != nil {
+		j.lost = &statement
+
+		return err //nolint:wrapcheck // the server says it
+	}
+
+	j.lost = nil
+
+	return nil
+}
+
+// insert answers for rows that are written out in the statement. Only a trigger can make more of them.
+func (j *Judge) insert(ctx context.Context, answer *Answer, change *sqltext.Change) error {
+	if known, seen := j.inserts[answer.Statement.Prefix()]; seen {
+		known.Statement = answer.Statement
+		*answer = known
+
+		return nil
+	}
+
+	work, err := j.reaches(ctx, answer.Statement, change)
+	if err != nil {
+		return err
+	}
+
+	refused, err := j.lab.Try(ctx, work.text)
+	if err != nil {
+		return err //nolint:wrapcheck // the lab says what it did
+	}
+
+	// What depends on the rows of production is not seen on tables without any.
+	if refused != nil && lab.Certain(refused) {
+		answer.Verdict, answer.Reason = Fails, answer.Statement.Hide(refused.Error())
+
+		return nil
+	}
+
+	if err := j.alone(work); err != nil {
+		return err
+	}
+
+	if len(j.live(work.named)) > 0 {
+		answer.Verdict = Moment
+	}
+
+	if work.target != nil && j.facts.Bare(*work.target) {
+		j.facts.Blur(*work.target)
+	}
+
+	j.inserts[answer.Statement.Prefix()] = *answer
+
+	return nil
+}
+
+// alone makes sure that a statement reaches nothing large beside the tables that it names.
+func (j *Judge) alone(work *writing) error {
+	if work.calls {
+		return errCalls
+	}
+
+	if beyond := j.large(work.reached); len(beyond) > 0 {
+		return fmt.Errorf("%w: a trigger also uses %s", errReach, strings.Join(beyond, " and "))
+	}
+
+	return nil
+}
+
+var (
+	errCalls = errors.New("it calls a function or a trigger that calls one, and that can change any table")
+	errReach = errors.New("it reaches more than it names")
+)
 
 // subject is a change with the tables around it.
 type subject struct {
@@ -77,16 +188,22 @@ type subject struct {
 	before map[sqltext.Name]*lab.Shape
 	after  map[sqltext.Name]*lab.Shape
 	kept   *lab.Snapshot
+	// present are the targets that were there before the statement.
+	present []sqltext.Name
+	// renamed holds the old names of columns by their new ones.
+	renamed map[string]string
+	// sources are the tables that a new one gets its rows from.
+	sources []sqltext.Name
 	// refused is why the server does not take the statement at all.
 	refused error
 }
 
 func (s *subject) all() []sqltext.Name { return slices.Concat(s.targets, s.around) }
 
-func (j *Judge) change(ctx context.Context, answer *Answer, change sqltext.Change) error {
+func (j *Judge) change(ctx context.Context, answer *Answer, change *sqltext.Change) error {
 	about, err := j.look(ctx, answer.Statement, change)
 	if err != nil {
-		return err
+		return errors.Join(err, j.settle(ctx, answer.Statement, about))
 	}
 
 	if about.refused != nil {
@@ -95,26 +212,51 @@ func (j *Judge) change(ctx context.Context, answer *Answer, change sqltext.Chang
 		return j.lab.Restore(ctx, about.kept, nil) //nolint:wrapcheck // the lab says what it did
 	}
 
-	err = j.held(ctx, answer, about)
+	err = j.examine(ctx, answer, about)
 	if err != nil {
-		return err
-	}
-
-	if j.used(about.targets) && change.Kind != sqltext.CreateTable {
-		err = j.weigh(ctx, answer, about)
-		if err != nil {
-			return err
-		}
-	} else if len(answer.Waits) > 0 {
-		answer.Verdict = Moment
+		return errors.Join(err, j.settle(ctx, answer.Statement, about))
 	}
 
 	err = j.carryOut(ctx, about)
 	if err != nil {
+		j.doubts = append(j.doubts, answer.Statement)
+
 		return err
 	}
 
 	return j.remember(ctx, about)
+}
+
+// examine finds out what a change that the server takes does to others.
+func (j *Judge) examine(ctx context.Context, answer *Answer, about *subject) error {
+	creates := about.change.Kind == sqltext.CreateTable || about.change.Kind == sqltext.CreateView
+
+	// With IF EXISTS a server also takes a statement about nothing.
+	if !creates && len(about.present) == 0 {
+		if !j.lab.Loaded {
+			return errAbsent
+		}
+
+		answer.Notes = append(answer.Notes, Note{Code: "absent", Text: "there is no such table or trigger in the schema"})
+
+		return nil
+	}
+
+	if err := j.held(ctx, answer, about); err != nil {
+		return err
+	}
+
+	switch {
+	case about.change.Copies:
+		return j.copies(ctx, answer, about)
+	// A table that nobody uses yet can still hold up one that is in use, by a foreign key between the two.
+	case !creates && len(j.live(slices.Concat(about.present, about.around))) > 0:
+		return j.weigh(ctx, answer, about)
+	case len(answer.Waits) > 0:
+		answer.Verdict = Moment
+	}
+
+	return nil
 }
 
 // carryOut leaves the tables as they are after the statement, without rows.
@@ -128,65 +270,34 @@ func (j *Judge) carryOut(ctx context.Context, about *subject) error {
 	return errors.Join(err, run.Refused)
 }
 
-// used reports whether one of the tables was there before the migration.
-func (j *Judge) used(tables []sqltext.Name) bool {
-	return slices.ContainsFunc(tables, func(name sqltext.Name) bool { return !slices.Contains(j.fresh, name) })
-}
-
-// remember keeps the names of tables that nobody outside of the migration uses yet.
-func (j *Judge) remember(ctx context.Context, about *subject) error {
-	if about.change.Kind == sqltext.CreateTable || about.change.Kind == sqltext.CreateView {
-		for _, target := range about.change.Targets {
-			made, err := j.lab.Find(ctx, target)
-			if err != nil {
-				return err //nolint:wrapcheck // the lab says what it did
-			}
-
-			if made.Exists && !slices.Contains(about.kept.Names(), made.Name) {
-				j.fresh = append(j.fresh, made.Name)
-			}
-		}
-	}
-
-	for from, to := range about.change.Renames {
-		if at := slices.Index(j.fresh, j.lab.Full(from)); at >= 0 {
-			j.fresh[at] = j.lab.Full(to)
-		}
-
-		j.facts.Rename(j.lab.Full(from), j.lab.Full(to))
-	}
-
-	return nil
-}
-
 // look finds the tables that a change is about and tries it once.
-func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change sqltext.Change) (*subject, error) {
+func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *sqltext.Change) (*subject, error) {
 	about := &subject{
-		change: change, text: statement.Text,
+		change: *change, text: statement.Text, renamed: statement.RenamedColumns(),
 		before: map[sqltext.Name]*lab.Shape{}, after: map[sqltext.Name]*lab.Shape{},
 	}
 
 	err := j.aim(ctx, about)
 	if err != nil {
-		return nil, err
+		return about, err
 	}
 
 	if about.around, err = j.lab.Relatives(ctx, about.targets); err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
+		return about, err //nolint:wrapcheck // the lab says what it did
 	}
 
 	if about.kept, err = j.lab.Snapshot(ctx, about.all()); err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
+		return about, err //nolint:wrapcheck // the lab says what it did
 	}
 
 	err = j.shapes(ctx, about.targets, about.before)
 	if err != nil {
-		return nil, err
+		return about, err
 	}
 
 	run, err := j.lab.Run(ctx, statement.Text, nil)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // the lab says what it did
+		return about, err //nolint:wrapcheck // the lab says what it did
 	}
 
 	about.refused = run.Refused
@@ -199,7 +310,7 @@ func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change sq
 
 // aim finds the tables that the statement names, and gives them the state they have in production.
 func (j *Judge) aim(ctx context.Context, about *subject) error {
-	named := about.change.Targets
+	named := slices.Concat(about.change.Targets, about.change.Others)
 
 	if about.change.Kind == sqltext.DropTrigger {
 		tables, err := j.lab.TableOfTrigger(ctx, named[0])
@@ -216,16 +327,40 @@ func (j *Judge) aim(ctx context.Context, about *subject) error {
 			return err //nolint:wrapcheck // the lab says what it did
 		}
 
-		if found.Exists && !found.View {
-			err = errors.Join(j.stored(found), j.lab.Match(ctx, found.Name))
-			if err != nil {
-				return fmt.Errorf("%s: %w", found.Name.Table, err)
-			}
+		if err := j.like(ctx, found); err != nil {
+			return err
 		}
 
-		if !slices.Contains(about.targets, found.Name) {
-			about.targets = append(about.targets, found.Name)
+		if slices.Contains(about.targets, found.Name) {
+			continue
 		}
+
+		about.targets = append(about.targets, found.Name)
+
+		if found.Exists {
+			about.present = append(about.present, found.Name)
+		}
+	}
+
+	return nil
+}
+
+// like gives a table that is there the state that it has in production.
+func (j *Judge) like(ctx context.Context, found lab.Found) error {
+	if !found.Exists {
+		return nil
+	}
+
+	if !j.lab.Mine(found.Name) {
+		return fmt.Errorf("%w: %s appeared, and lockcost did not make it", lab.ErrForeign, found.Name)
+	}
+
+	if found.View {
+		return nil
+	}
+
+	if err := errors.Join(j.stored(found), j.lab.Match(ctx, found.Name)); err != nil {
+		return fmt.Errorf("%s: %w", found.Name.Table, err)
 	}
 
 	return nil
@@ -236,8 +371,8 @@ var errEngine = errors.New("only tables of InnoDB are judged")
 // stored refuses a table of another engine, on the scratch server or in production.
 func (j *Judge) stored(found lab.Found) error {
 	engines := []string{found.Engine}
-	if j.facts != nil && found.Name.Schema == j.facts.Schema {
-		engines = append(engines, j.facts.Tables[found.Name.Table].Engine)
+	if known, there := j.facts.Table(found.Name); there {
+		engines = append(engines, known.Engine)
 	}
 
 	for _, engine := range engines {
@@ -307,7 +442,7 @@ func (j *Judge) few(about *subject) func(context.Context) error {
 	return func(ctx context.Context) error {
 		for name, shape := range about.before {
 			// A table that takes no made-up rows is held without one.
-			_, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: fewRows, Shape: shape, After: about.after[name]})
+			_, err := j.lab.Fill(ctx, &lab.Filling{Table: name, Rows: fewRows, Shape: shape, After: about.after[name], Renamed: about.renamed})
 			if err != nil && !errors.Is(err, lab.ErrRows) {
 				return err //nolint:wrapcheck // the lab says what it did
 			}
@@ -327,7 +462,7 @@ func (j *Judge) held(ctx context.Context, answer *Answer, about *subject) error 
 			return err //nolint:wrapcheck // the lab says what it did
 		}
 
-		if found.Exists && !slices.Contains(j.fresh, name) {
+		if found.Exists && j.isLive(name) {
 			tables = append(tables, name)
 		}
 	}

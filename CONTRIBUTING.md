@@ -24,4 +24,4 @@ make prove IMAGE=mariadb:11.8.10
 make prove IMAGE=mysql:8.4.13 CASE='MODIFY total'
 ```
 
-runs every kind of change on a server that stands for production, while others read and write its tables, and compares what happened with what lockcost said. CI does that for each version that the README names.
+runs every kind of change on a server that stands for production, while others read and write its tables, and compares what happened with what lockcost said. CI does that for each version that the README names, once, when a pull request leaves draft. So open one as a draft, and mark it as ready when nothing changes any more.

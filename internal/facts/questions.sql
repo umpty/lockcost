@@ -7,16 +7,16 @@ SELECT JSON_OBJECT('lockcost', 1, 'version', VERSION(), 'build', @@version_comme
 
 SET @variables = IF(VERSION() LIKE '%MariaDB%', 'information_schema', 'performance_schema');
 SET @question = CONCAT('SELECT JSON_OBJECT(''variable'', LOWER(variable_name), ''value'', variable_value) FROM ', @variables, '.global_variables
-  WHERE LOWER(variable_name) IN (''alter_algorithm'', ''aurora_version'', ''binlog_alter_two_phase'', ''character_set_server'', ''collation_server'',
-  ''datadir'', ''explicit_defaults_for_timestamp'', ''foreign_key_checks'', ''innodb_buffer_pool_size'', ''innodb_default_row_format'',
+  WHERE LOWER(variable_name) IN (''alter_algorithm'', ''aurora_version'', ''character_set_server'', ''collation_server'', ''explicit_defaults_for_timestamp'',
+  ''foreign_key_checks'', ''innodb_autoinc_lock_mode'', ''innodb_buffer_pool_size'', ''innodb_default_row_format'',
   ''innodb_file_per_table'', ''innodb_instant_alter_column_allowed'', ''innodb_online_alter_log_max_size'', ''innodb_page_size'',
-  ''innodb_sort_buffer_size'', ''innodb_stats_on_metadata'', ''innodb_strict_mode'', ''lock_wait_timeout'', ''log_bin'', ''lower_case_table_names'',
-  ''old_alter_table'', ''old_mode'', ''read_only'', ''sql_mode'', ''wsrep_on'')');
+  ''innodb_sort_buffer_size'', ''innodb_stats_on_metadata'', ''innodb_strict_mode'', ''log_bin'', ''lower_case_table_names'',
+  ''old_alter_table'', ''old_mode'', ''sql_mode'', ''transaction_isolation'', ''tx_isolation'', ''wsrep_on'')');
 PREPARE question FROM @question;
 EXECUTE question;
 
 SELECT JSON_OBJECT('table', table_name, 'type', table_type, 'engine', engine, 'format', row_format,
-  'rows', table_rows, 'data', data_length, 'indexes', index_length)
+  'rows', table_rows, 'data', data_length, 'indexes', index_length, 'free', data_free)
   FROM information_schema.tables
   WHERE table_schema = DATABASE() AND @@GLOBAL.innodb_stats_on_metadata = 0;
 
@@ -31,6 +31,13 @@ SELECT IF(COUNT(*) = 0, '0', 'total_row_versions') INTO @versions
   WHERE table_schema = 'information_schema' AND table_name = 'INNODB_TABLES' AND column_name = 'TOTAL_ROW_VERSIONS';
 SET @question = CONCAT('SELECT JSON_OBJECT(''inside'', name, ''columns'', n_cols, ''versions'', ', @versions, ')
   FROM information_schema.', @inside, '
+  WHERE DATABASE() NOT REGEXP ''^[A-Za-z0-9_]+$'' OR LEFT(name, CHAR_LENGTH(DATABASE()) + 1) = CONCAT(DATABASE(), ''/'')');
+PREPARE question FROM @question;
+EXECUTE question;
+DEALLOCATE PREPARE question;
+
+SET @question = CONCAT('SELECT JSON_OBJECT(''space'', name, ''size'', file_size)
+  FROM information_schema.', IF(@inside = 'innodb_tables', 'innodb_tablespaces', 'innodb_sys_tablespaces'), '
   WHERE DATABASE() NOT REGEXP ''^[A-Za-z0-9_]+$'' OR LEFT(name, CHAR_LENGTH(DATABASE()) + 1) = CONCAT(DATABASE(), ''/'')');
 PREPARE question FROM @question;
 EXECUTE question;

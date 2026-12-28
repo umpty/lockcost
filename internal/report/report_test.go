@@ -163,6 +163,33 @@ func TestWritesTimesTheWayPeopleSayThem(t *testing.T) {
 	}
 }
 
+func TestShortensALongStatement(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	found := locked(t)
+	found.Answers = found.Answers[1:2]
+	found.Answers[0].Statement = statement(t, "ALTER TABLE orders ADD COLUMN "+strings.Repeat("x", 200)+" INT")
+
+	if err := found.Text(&out, false); err != nil || !strings.Contains(out.String(), "xxx...  line 3\n") {
+		t.Errorf("%v:\n%s", err, out.String())
+	}
+}
+
+func TestSaysWhichSettingsDiffer(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	found := locked(t)
+	found.Production, found.Different = "8.4.12", []string{"sql_mode is ANSI there and empty here"}
+
+	if err := found.Text(&out, false); err != nil || !strings.Contains(out.String(), ". Production has 8.4.12\nOTHER SETTINGS sql_mode is ANSI there and empty here\n") {
+		t.Errorf("%v:\n%s", err, out.String())
+	}
+}
+
 func TestCountsOneAsOne(t *testing.T) {
 	t.Parallel()
 

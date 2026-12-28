@@ -2,6 +2,7 @@ package judge
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,8 @@ func one(t *testing.T, text string) sqltext.Statement {
 
 	return read
 }
+
+func judging(known *facts.Facts) *Judge { return New(&lab.Lab{Server: &lab.Server{}}, known) }
 
 // took is a sight of two runs, in which readers and writers stood still this long during the second.
 func took(small, large, reads, writes time.Duration) *sight {
@@ -75,12 +78,33 @@ func TestDecidesByTheWorseOfWordAndSight(t *testing.T) {
 			t.Parallel()
 
 			answer := &Answer{Statement: one(t, test.statement)}
-			decide(answer, &test.said, test.seen)
+			judging(nil).decide(answer, &subject{}, &test.said, test.seen)
 
 			if answer.Verdict != test.want || !slices.Equal(answer.Stopped, test.stopped) {
 				t.Errorf("%s on %q, want %s on %q", answer.Verdict, answer.Stopped, test.want, test.stopped)
 			}
 		})
+	}
+}
+
+func TestSeesGrowthByTheDifference(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	for name, test := range map[string]struct {
+		small, large time.Duration
+		want         bool
+	}{
+		"only a definition":          {6 * ms, 9 * ms, false},
+		"slow and only a definition": {60 * ms, 70 * ms, false},
+		"less than twice as long":    {60 * ms, 110 * ms, true},
+		"long":                       {260 * ms, 260 * ms, true},
+		"a hiccup at the start":      {90 * ms, 10 * ms, false},
+	} {
+		if got := took(test.small, test.large, 0, 0).grows(); got != test.want {
+			t.Errorf("%s: %t", name, got)
+		}
 	}
 }
 
@@ -115,7 +139,7 @@ func TestCarriesTheTimeOverToProduction(t *testing.T) {
 	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: 4000000, Data: 3 << 30, Indexes: 1 << 30}}}
 
 	answer := &Answer{Verdict: WritesWait, Rewrites: true}
-	New(nil, known).estimate(answer, about, took(300*time.Millisecond, time.Second, 0, 0))
+	judging(known).estimate(answer, about, took(300*time.Millisecond, time.Second, 0, 0))
 
 	// A thousand times the rows and the bytes, from the faster run on, and the disk on top of the slower one.
 	if answer.Time == nil || answer.Time.Low != 400*time.Second || answer.Time.High < 1500*time.Second || answer.Time.High > 2*time.Hour {
@@ -127,7 +151,7 @@ func TestCarriesTheTimeOverToProduction(t *testing.T) {
 	}
 
 	unknown := &Answer{Verdict: Online}
-	New(nil, nil).estimate(unknown, about, took(300*time.Millisecond, time.Second, 0, 0))
+	judging(nil).estimate(unknown, about, took(300*time.Millisecond, time.Second, 0, 0))
 
 	if unknown.Time != nil || unknown.Unmeasured == "" {
 		t.Errorf("without facts = %+v", unknown)
@@ -145,7 +169,7 @@ func TestShortGrowthCountsOnlyWhenTheTableIsLarge(t *testing.T) {
 		known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: table}}
 		answer := &Answer{Verdict: AllWait, Stopped: []string{orders}}
 
-		New(nil, known).estimate(answer, about, took(5*time.Millisecond, 60*time.Millisecond, 0, 0))
+		judging(known).estimate(answer, about, took(5*time.Millisecond, 60*time.Millisecond, 0, 0))
 
 		if answer.Verdict != want || (answer.Time == nil) != (want == Moment) {
 			t.Errorf("%d times as large: %s, %+v", scale, answer.Verdict, answer.Time)
@@ -161,8 +185,75 @@ func TestSmallTablesAreMeasuredAsTheyAre(t *testing.T) {
 
 	for rows, want := range map[int64][]int64{0: {1, 1}, 100: {25, 100}, 1 << 40: {1 << 20, 2000000}} {
 		known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: rows, Data: rows * 16}}}
-		if got := New(nil, known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
+		if got := judging(known).size(about).rows; !slices.Equal(got, want) && rows <= 100 || got[1] > mostRows {
 			t.Errorf("%d rows are measured with %d, want %d", rows, got, want)
 		}
+	}
+}
+
+func TestCountsWhatTheDiskHasToDo(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+	known := &facts.Facts{
+		Schema: shop, Settings: map[string]string{"innodb_buffer_pool_size": "1073741824"},
+		Tables: map[string]facts.Table{orders: {Rows: 4000, Data: 3000 << 20, Indexes: 1000 << 20}},
+	}
+
+	// The runs took no time at all, so what is left is reading 3000 MB in pages of 16 KB, 3000 a second, and writing:
+	// three times 4000 MB for a copy, and at most what fits in the memory of production for the rest, at 125 MB a second.
+	for name, test := range map[string]struct {
+		answer Answer
+		want   time.Duration
+	}{
+		"a copy":   {Answer{Verdict: WritesWait, Algorithm: byCopy, Rewrites: true}, 160 * time.Second},
+		"an index": {Answer{Verdict: Online, Algorithm: inplace}, 72192 * time.Millisecond},
+	} {
+		judging(known).estimate(&test.answer, about, took(1, 1, 0, 0))
+
+		if got := test.answer.Time; got == nil || (got.High-test.want).Abs() > 10*time.Millisecond {
+			t.Errorf("%s: %+v, want %v", name, got, test.want)
+		}
+	}
+}
+
+func TestWarnsForReplicas(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		known *facts.Facts
+		want  bool
+	}{
+		"not asked":    {nil, true},
+		"no replica":   {&facts.Facts{Settings: map[string]string{"log_bin": "OFF"}}, false},
+		"a log":        {&facts.Facts{Settings: map[string]string{"log_bin": "ON"}}, true},
+		"one connects": {&facts.Facts{Replicas: 1}, true},
+	} {
+		answer := &Answer{Verdict: Online}
+		judging(test.known).note(answer, &subject{})
+
+		if got := slices.ContainsFunc(answer.Notes, func(n Note) bool { return n.Code == "replicas" }); got != test.want {
+			t.Errorf("%s: %+v", name, answer.Notes)
+		}
+	}
+}
+
+func TestDoesNotUseOldStatistics(t *testing.T) {
+	t.Parallel()
+
+	name := sqltext.Name{Schema: shop, Table: orders}
+	about := &subject{targets: []sqltext.Name{name}, before: map[sqltext.Name]*lab.Shape{name: {}}}
+	known := &facts.Facts{Schema: shop, Tables: map[string]facts.Table{orders: {Rows: 0, Data: 16384, File: 1 << 30}}}
+	answer := &Answer{Verdict: WritesWait, Algorithm: byCopy, Rewrites: true}
+
+	judging(known).estimate(answer, about, took(time.Second, time.Second, 0, 0))
+
+	if answer.Time != nil || !answer.Finding(time.Hour) || !strings.Contains(answer.Unmeasured, "ANALYZE TABLE") {
+		t.Errorf("%+v", answer)
+	}
+
+	if small, _ := judging(known).small([]sqltext.Name{name}); small {
+		t.Error("a table with old statistics counts as small")
 	}
 }

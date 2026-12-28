@@ -55,6 +55,15 @@ func Misspelled(err error) bool {
 	return ok && slices.Contains([]uint16{syntaxError, unknownWord, unknownWord2}, said.Number)
 }
 
+// Certain reports whether a write fails for its text and the tables, whatever rows there are.
+func Certain(err error) bool {
+	const unknownDatabase, unknownColumn, wrongCount, noTable, unknownTable = 1049, 1054, 1136, 1146, 1109
+
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && slices.Contains([]uint16{syntaxError, unknownDatabase, unknownColumn, wrongCount, noTable, unknownTable}, said.Number)
+}
+
 // Said returns the message of the server without its advice.
 func Said(err error) string {
 	said, ok := errors.AsType[*mysql.MySQLError](err)
@@ -75,11 +84,11 @@ type Refusal struct {
 }
 
 // Refusals compares a table before and after a change and tells which rows the new one does not take.
-func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
+func (s *Shape) Refusals(after *Shape, table sqltext.Name, renamed map[string]string) []Refusal {
 	var refusals []Refusal
 
 	for _, added := range after.indexes {
-		if slices.ContainsFunc(s.indexes, func(i index) bool { return i.columns == added.columns }) || slices.Contains(added.parts, "an expression") {
+		if slices.ContainsFunc(s.indexes, func(i index) bool { return i.columns == added.under(renamed) }) || slices.Contains(added.parts, "an expression") {
 			continue
 		}
 
@@ -92,7 +101,7 @@ func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
 	}
 
 	for _, now := range after.columns {
-		at := slices.IndexFunc(s.columns, func(c column) bool { return strings.EqualFold(c.name, now.name) })
+		at := slices.IndexFunc(s.columns, func(c column) bool { return strings.EqualFold(c.name, before(renamed, now.name)) })
 		if at < 0 {
 			continue
 		}
@@ -102,7 +111,7 @@ func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
 			refusals = append(refusals, Refusal{
 				Code: "nulls",
 				Text: "fails when " + now.name + " is NULL in a row, or fills in an empty value without strict mode. This counts them",
-				SQL:  "SELECT COUNT(*) FROM " + sqltext.Quote(table.Table) + " WHERE " + sqltext.Quote(now.name) + " IS NULL",
+				SQL:  "SELECT COUNT(*) FROM " + sqltext.Quote(table.Table) + " WHERE " + sqltext.Quote(was.name) + " IS NULL",
 			})
 		}
 
@@ -115,4 +124,17 @@ func (s *Shape) Refusals(after *Shape, table sqltext.Name) []Refusal {
 	}
 
 	return refusals
+}
+
+// under returns the columns of an index by the names that they had before the change.
+func (i *index) under(renamed map[string]string) string {
+	columns := i.columns
+
+	for _, part := range i.parts {
+		if old := before(renamed, part); old != part {
+			columns = strings.ReplaceAll(columns, sqltext.Quote(part), sqltext.Quote(old))
+		}
+	}
+
+	return columns
 }

@@ -23,6 +23,9 @@ type sizing struct {
 	table sqltext.Name
 	real  facts.Table
 	known bool
+	// stale says that production has statistics that do not fit the file, which has this many bytes.
+	stale bool
+	file  int64
 	// rowBytes is the size of a row without the indexes, or 0.
 	rowBytes int64
 	// ratio is how many times larger the table is in production than the memory for it.
@@ -35,14 +38,19 @@ func (j *Judge) largest(about *subject) *sizing {
 	chosen := &sizing{}
 
 	for _, target := range about.targets {
-		if about.before[target] == nil || slices.Contains(j.fresh, target) {
+		if about.before[target] == nil || j.isFresh(target) && len(j.live(about.around)) == 0 {
 			continue
 		}
 
 		candidate := &sizing{table: target}
-		if j.facts != nil {
-			candidate.real, candidate.known = j.facts.Tables[target.Table]
-			candidate.known = candidate.known && target.Schema == j.facts.Schema
+		if table, known := j.facts.Table(target); known {
+			candidate.known = table.Sized()
+			candidate.stale = table.Stale()
+			candidate.file = table.File
+
+			if candidate.known {
+				candidate.real = table
+			}
 		}
 
 		if chosen.table.Table == "" || candidate.real.Bytes() > chosen.real.Bytes() {
@@ -91,7 +99,7 @@ func (j *Judge) buffer() int64 {
 }
 
 // decide turns what the server said and what was seen into a verdict. Where the two differ the worse one counts.
-func decide(answer *Answer, said *word, seen *sight) {
+func (j *Judge) decide(answer *Answer, about *subject, said *word, seen *sight) {
 	last, read := seen.last(), answer.Statement.Read()
 	answer.Algorithm, answer.Lock, answer.Why = said.clauses.Algorithm, said.clauses.Lock, said.why
 	answer.Rewrites = last.Copied > 0 || last.Rebuilt && said.known
@@ -106,7 +114,12 @@ func decide(answer *Answer, said *word, seen *sight) {
 	}
 
 	if said.known || len(seen.runs) > 0 {
-		answer.Verdict, answer.Stopped = judged(answer, said, seen, read.Targets[0].Table)
+		targets := append(make([]string, 0, len(read.Others)+1), read.Targets[0].Table)
+		for _, other := range read.Others {
+			targets = append(targets, other.Table)
+		}
+
+		j.settled(answer, about, said, seen, targets)
 
 		return
 	}
@@ -121,8 +134,33 @@ func decide(answer *Answer, said *word, seen *sight) {
 	answer.Reason = "the server has no way to ask how it does this, and it was not seen on rows"
 }
 
+// settled gives the verdict as those see it who use the tables. A table that nobody else knows yet holds up nobody.
+func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight, targets []string) {
+	verdict, stopped := judged(answer, said, seen, targets)
+	used := j.inUse(about, stopped)
+
+	if len(stopped) > 0 && len(used) == 0 {
+		verdict = Online
+
+		if j.facts.Bare(j.lab.Full(answer.Statement.Read().Targets[0])) {
+			verdict = Moment
+		}
+	}
+
+	answer.Verdict, answer.Stopped = verdict, used
+}
+
+// inUse leaves out the tables that nobody else knows yet.
+func (j *Judge) inUse(about *subject, tables []string) []string {
+	return slices.DeleteFunc(tables, func(table string) bool {
+		at := slices.IndexFunc(about.all(), func(n sqltext.Name) bool { return n.Table == table })
+
+		return at >= 0 && j.isFresh(about.all()[at])
+	})
+}
+
 // judged returns the verdict on what the server explained or what was seen on rows, and the tables that others wait for.
-func judged(answer *Answer, said *word, seen *sight, target string) (verdict Verdict, stopped []string) {
+func judged(answer *Answer, said *word, seen *sight, targets []string) (verdict Verdict, stopped []string) {
 	last := seen.last()
 	unseen := len(seen.runs) == 0 && said.clauses.Algorithm != instant
 
@@ -130,7 +168,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 		return Moment, nil
 	}
 
-	writes, reads := waiting(said, last, target)
+	writes, reads := waiting(said, last, targets[0])
 
 	switch {
 	case len(reads) > 0:
@@ -138,7 +176,7 @@ func judged(answer *Answer, said *word, seen *sight, target string) (verdict Ver
 	case len(writes) > 0:
 		return WritesWait, writes
 	case !said.known && last.Took < tellable:
-		return AllWait, []string{target}
+		return AllWait, targets
 	default:
 		return Online, nil
 	}
@@ -181,8 +219,15 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 	}
 
 	size := j.size(about)
+	if size.stale {
+		answer.Unmeasured = "because the statistics of production do not fit the file of " + size.table.Table + ", which has " + Bytes(size.file) +
+			". Run ANALYZE TABLE there and ask again"
+
+		return
+	}
+
 	if !size.known {
-		answer.Unmeasured = "because the size of " + size.table.Table + " in production is not known without --facts"
+		answer.Unmeasured = "because the size of " + size.table.Table + " in production is not known"
 
 		return
 	}
@@ -282,7 +327,7 @@ func refusals(about *subject, target sqltext.Name) []Note {
 		return nil
 	}
 
-	found := before.Refusals(after, target)
+	found := before.Refusals(after, target, about.renamed)
 	notes := make([]Note, 0, len(found))
 
 	for _, refusal := range found {

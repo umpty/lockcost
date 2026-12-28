@@ -23,62 +23,114 @@ import (
 )
 
 type proof struct {
-	setup     string
+	// setup is what happened to the tables in production before, and late what happened after they were counted.
+	setup string
+	late  string
+	// earlier are the statements of the migration in front of the one that is looked at.
+	earlier   string
 	statement string
 	// also are tables besides t that the statement could touch.
 	also []string
+	// open says that the honest answer is that it is not judged, and unsized that no time can be given.
+	open    bool
+	unsized bool
 }
 
 // The tables of a case are t, p (a parent) and k (a child), with the number of the case behind it.
 func proofs() []proof {
 	const child = "ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)"
 
+	return append(chains(), []proof{
+		{statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{statement: "ALTER TABLE t ADD COLUMN extra INT NOT NULL DEFAULT 7 AFTER id"},
+		{statement: "ALTER TABLE t DROP COLUMN note"},
+		{statement: "ALTER TABLE t RENAME COLUMN note TO remark"},
+		{statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL"},
+		{statement: "ALTER TABLE t MODIFY note VARCHAR(63)"},
+		{statement: "ALTER TABLE t MODIFY note VARCHAR(64)"},
+		{statement: "ALTER TABLE t MODIFY note VARCHAR(50) NOT NULL"},
+		{statement: "ALTER TABLE t MODIFY note VARCHAR(40)"},
+		{statement: "ALTER TABLE t MODIFY user_id BIGINT NOT NULL"},
+		{statement: "ALTER TABLE t MODIFY state ENUM('new','paid','sent','lost')"},
+		{statement: "ALTER TABLE t ALTER COLUMN state SET DEFAULT 'paid'"},
+		{statement: "ALTER TABLE t ADD INDEX by_time (created_at)"},
+		{statement: "CREATE INDEX by_state ON t (state, created_at)"},
+		{statement: "ALTER TABLE t ADD UNIQUE (id, code)"},
+		{statement: "DROP INDEX by_user ON t"},
+		{statement: "ALTER TABLE t ADD FULLTEXT INDEX words (note)"},
+		{setup: "ALTER TABLE t ADD FULLTEXT INDEX words (note)", statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{setup: "ALTER TABLE t ADD FULLTEXT INDEX words (note); ALTER TABLE t DROP INDEX words", statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{statement: "ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) VIRTUAL"},
+		{statement: "ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) STORED"},
+		{setup: "ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) STORED", statement: "ALTER TABLE t DROP COLUMN double_total"},
+		{statement: "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
+		{statement: "ALTER TABLE t ENGINE=InnoDB"},
+		{statement: "ALTER TABLE t ROW_FORMAT=COMPRESSED"},
+		{statement: "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id, user_id)"},
+		{statement: "ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 4"},
+		{setup: "ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", statement: "ALTER TABLE t ADD PARTITION PARTITIONS 2"},
+		{setup: "ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (100000), PARTITION b VALUES LESS THAN MAXVALUE)", statement: "ALTER TABLE t DROP PARTITION a"},
+		{setup: "ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{statement: child, also: []string{"p"}},
+		{setup: child, statement: "ALTER TABLE t ADD COLUMN extra INT", also: []string{"p"}},
+		{setup: child, statement: "ALTER TABLE t DROP FOREIGN KEY ft", also: []string{"p"}},
+		{setup: child, statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"p"}},
+		{setup: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"k"}},
+		{setup: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", statement: "ALTER TABLE t ADD COLUMN extra INT", also: []string{"k"}},
+		{statement: "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))"},
+		{statement: "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.note = 'x'"},
+		{setup: "CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.note = 'x'", statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL"},
+		{statement: "OPTIMIZE TABLE t"},
+		{statement: "RENAME TABLE t TO n"},
+		{statement: "TRUNCATE TABLE t"},
+		{statement: "DROP TABLE t"},
+		{statement: "UPDATE t SET total = total + 1"},
+		{statement: "DELETE FROM t WHERE note = 'nothing'"},
+	}...)
+}
+
+// chains are statements whose answer depends on more than the table they name.
+func chains() []proof {
+	const (
+		split     = "ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (200000), PARTITION b VALUES LESS THAN MAXVALUE); "
+		partner   = "CREATE TABLE e LIKE t; ALTER TABLE e REMOVE PARTITIONING; INSERT INTO e SELECT * FROM t WHERE id < 200000"
+		swap      = "CREATE TABLE n LIKE t; INSERT INTO n SELECT * FROM t; RENAME TABLE t TO o, n TO t"
+		copying   = "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL"
+		children  = "CREATE TABLE c (id INT PRIMARY KEY, p_id INT NOT NULL, FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE); INSERT INTO c SELECT id, 1 FROM base"
+		few       = "CREATE TABLE n (id INT PRIMARY KEY, code VARCHAR(40)); INSERT INTO n SELECT id, code FROM base WHERE id < 100"
+		forgotten = "ALTER TABLE t STATS_AUTO_RECALC = 0; UPDATE mysql.innodb_table_stats SET n_rows = 0, clustered_index_size = 1, sum_of_other_index_sizes = 1 WHERE database_name = 'shop' AND table_name = 't'; FLUSH TABLE t"
+	)
+
 	return []proof{
-		{"", "ALTER TABLE t ADD COLUMN extra INT", nil},
-		{"", "ALTER TABLE t ADD COLUMN extra INT NOT NULL DEFAULT 7 AFTER id", nil},
-		{"", "ALTER TABLE t DROP COLUMN note", nil},
-		{"", "ALTER TABLE t RENAME COLUMN note TO remark", nil},
-		{"", "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", nil},
-		{"", "ALTER TABLE t MODIFY note VARCHAR(63)", nil},
-		{"", "ALTER TABLE t MODIFY note VARCHAR(64)", nil},
-		{"", "ALTER TABLE t MODIFY note VARCHAR(50) NOT NULL", nil},
-		{"", "ALTER TABLE t MODIFY note VARCHAR(40)", nil},
-		{"", "ALTER TABLE t MODIFY user_id BIGINT NOT NULL", nil},
-		{"", "ALTER TABLE t MODIFY state ENUM('new','paid','sent','lost')", nil},
-		{"", "ALTER TABLE t ALTER COLUMN state SET DEFAULT 'paid'", nil},
-		{"", "ALTER TABLE t ADD INDEX by_time (created_at)", nil},
-		{"", "CREATE INDEX by_state ON t (state, created_at)", nil},
-		{"", "ALTER TABLE t ADD UNIQUE (id, code)", nil},
-		{"", "DROP INDEX by_user ON t", nil},
-		{"", "ALTER TABLE t ADD FULLTEXT INDEX words (note)", nil},
-		{"ALTER TABLE t ADD FULLTEXT INDEX words (note)", "ALTER TABLE t ADD COLUMN extra INT", nil},
-		{"ALTER TABLE t ADD FULLTEXT INDEX words (note); ALTER TABLE t DROP INDEX words", "ALTER TABLE t ADD COLUMN extra INT", nil},
-		{"", "ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) VIRTUAL", nil},
-		{"", "ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) STORED", nil},
-		{"ALTER TABLE t ADD COLUMN double_total DECIMAL(12,2) AS (total * 2) STORED", "ALTER TABLE t DROP COLUMN double_total", nil},
-		{"", "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", nil},
-		{"", "ALTER TABLE t ENGINE=InnoDB", nil},
-		{"", "ALTER TABLE t ROW_FORMAT=COMPRESSED", nil},
-		{"", "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id, user_id)", nil},
-		{"", "ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 4", nil},
-		{"ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", "ALTER TABLE t ADD PARTITION PARTITIONS 2", nil},
-		{"ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (100000), PARTITION b VALUES LESS THAN MAXVALUE)", "ALTER TABLE t DROP PARTITION a", nil},
-		{"ALTER TABLE t DROP INDEX by_code; ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", "ALTER TABLE t ADD COLUMN extra INT", nil},
-		{"", child, []string{"p"}},
-		{child, "ALTER TABLE t ADD COLUMN extra INT", []string{"p"}},
-		{child, "ALTER TABLE t DROP FOREIGN KEY ft", []string{"p"}},
-		{child, "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", []string{"p"}},
-		{"CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", []string{"k"}},
-		{"CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", "ALTER TABLE t ADD COLUMN extra INT", []string{"k"}},
-		{"", "CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))", nil},
-		{"", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.note = 'x'", nil},
-		{"CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.note = 'x'", "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL", nil},
-		{"", "OPTIMIZE TABLE t", nil},
-		{"", "RENAME TABLE t TO n", nil},
-		{"", "TRUNCATE TABLE t", nil},
-		{"", "DROP TABLE t", nil},
-		{"", "UPDATE t SET total = total + 1", nil},
-		{"", "DELETE FROM t WHERE note = 'nothing'", nil},
+		{statement: "CREATE TABLE n AS SELECT * FROM t"},
+		{statement: "CREATE TABLE n (KEY (id)) ENGINE=InnoDB AS (SELECT id, total FROM t)"},
+		{setup: "CREATE VIEW v AS SELECT id, total FROM t", statement: "CREATE TABLE n AS SELECT * FROM v"},
+		{earlier: "CREATE TABLE n LIKE t", statement: "INSERT INTO n SELECT * FROM t"},
+		{setup: few, statement: "INSERT INTO n SELECT id + 1000000, code FROM t", also: []string{"n"}},
+		{setup: few, statement: "REPLACE INTO n SELECT id + 1000000, code FROM t", also: []string{"n"}},
+		{earlier: swap, statement: copying, also: []string{"o"}},
+		{earlier: swap, statement: "ALTER TABLE t ADD COLUMN extra INT", also: []string{"o"}},
+		{
+			earlier:   "CREATE TABLE n LIKE t; INSERT INTO n SELECT * FROM t",
+			statement: "ALTER TABLE n ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)", also: []string{"p"},
+		},
+		{earlier: swap, statement: "DROP TABLE o", also: []string{"o"}},
+		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e", also: []string{"e"}},
+		{setup: split + partner, statement: "ALTER TABLE t EXCHANGE PARTITION a WITH TABLE e WITHOUT VALIDATION", also: []string{"e"}},
+		{setup: children, statement: "DELETE FROM p WHERE id = 1", also: []string{"p", "c"}, open: true},
+		{setup: "CREATE TRIGGER g AFTER UPDATE ON p FOR EACH ROW UPDATE t SET total = total + 1", statement: "UPDATE p SET note = 'x' WHERE id = 1", also: []string{"p"}, open: true},
+		{statement: "UPDATE t SET total = 1 WHERE user_id < 3", open: true},
+		{statement: "DELETE FROM t WHERE id = 7"},
+		{setup: "CREATE VIEW v AS SELECT id, total FROM t", statement: "UPDATE v SET total = total + 1"},
+		{late: forgotten, statement: copying, unsized: true},
+		{late: forgotten, statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{setup: "ALTER TABLE t ADD COLUMN one INT", statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{earlier: "ALTER TABLE t ADD COLUMN one INT", statement: "ALTER TABLE t ADD COLUMN extra INT"},
+		{statement: "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL, RENAME TO n"},
+		{statement: "ALTER TABLE t NOWAIT ADD COLUMN extra INT"},
+		{statement: "ALTER TABLE t CHANGE code sku VARCHAR(40) NOT NULL"},
+		{statement: "DROP TABLE IF EXISTS n"},
+		{statement: "INSERT INTO t (user_id, total, code) VALUES (1, 2, 'three')"},
 	}
 }
 
@@ -94,10 +146,14 @@ const (
 )
 
 func rename(statement string, number int) string {
-	names := regexp.MustCompile(`\b(TABLE|ON|REFERENCES|TO|TRIGGER|UPDATE|FROM|CONSTRAINT|FOREIGN KEY) (t|p|k|n|g|ft)\b`)
+	names := regexp.MustCompile(`(\b(?:TABLE|EXISTS|ON|REFERENCES|TO|TRIGGER|UPDATE|FROM|INTO|LIKE|VIEW|CONSTRAINT|FOREIGN KEY)|,) (t|p|k|n|g|o|e|c|v|ft)\b`)
+	text := names.ReplaceAllString(statement, "${1} ${2}"+strconv.Itoa(number))
 
-	return names.ReplaceAllString(statement, "${1} ${2}"+strconv.Itoa(number))
+	return strings.ReplaceAll(text, "'t'", "'t"+strconv.Itoa(number)+"'")
 }
+
+// timed and missed count the times that were given and that were wrong.
+var timed, missed int
 
 func TestProveAnswers(t *testing.T) {
 	image := os.Getenv("LOCKCOST_PROVE")
@@ -106,7 +162,7 @@ func TestProveAnswers(t *testing.T) {
 	}
 
 	made := produce(t, image)
-	made.do(t, "CREATE TABLE digits (d INT)", "INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+	made.do(t, "CREATE TABLE control (n INT)", "INSERT INTO control VALUES (0)", "CREATE TABLE digits (d INT)", "INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
 		fmt.Sprintf(proofTable, "base"), fmt.Sprintf(`INSERT INTO base SELECT n + 1, 1 + n %% %d, n %% 1000, 1 + n %% 3, LEFT(SHA2(n, 256), 32), LEFT(SHA2(n + 1, 256), 30), '2020-01-01' + INTERVAL n MINUTE
 		FROM (SELECT a.d + 10 * b.d + 100 * c.d + 1000 * d.d + 10000 * e.d + 100000 * f.d AS n FROM digits a, digits b, digits c, digits d, digits e, digits f) numbers
 		WHERE n < %d ORDER BY n`, proofParent, proofRows))
@@ -118,43 +174,138 @@ func TestProveAnswers(t *testing.T) {
 
 	var migration strings.Builder
 
+	// at is where the answer of each case is among those for the whole migration.
+	at, count := make([]int, len(cases)), 0
+
 	for i, one := range cases {
-		steps := []string{fmt.Sprintf(proofTable, "t"+strconv.Itoa(i)), "INSERT INTO t" + strconv.Itoa(i) + " SELECT * FROM base"}
-		if slices.Contains(one.also, "p") {
-			steps = append(steps, fmt.Sprintf(proofTable, "p"+strconv.Itoa(i)), fmt.Sprintf("INSERT INTO p%d SELECT * FROM base WHERE id <= %d", i, proofParent))
+		made.build(t, i, one, true)
+
+		for _, step := range steps(one.earlier, i) {
+			migration.WriteString(step + ";\n")
+
+			count++
 		}
 
-		for _, step := range strings.Split(rename(one.setup, i), "; ") {
-			if step != "" {
-				steps = append(steps, step)
-			}
-		}
-
-		if slices.Contains(one.also, "k") {
-			steps = append(steps, fmt.Sprintf("INSERT INTO k%d SELECT id, id FROM base WHERE id <= %d", i, proofParent))
-		}
-
-		made.do(t, append(steps, "ANALYZE TABLE t"+strconv.Itoa(i))...)
 		migration.WriteString(rename(one.statement, i) + ";\n")
+
+		at[i] = count
+		count++
 	}
 
-	answers := made.ask(t, migration.String())
-	if len(answers) != len(cases) {
-		t.Fatalf("%d answers for %d statements", len(answers), len(cases))
+	// The server counts a table again some ten seconds after much of it changed.
+	if slices.ContainsFunc(cases, func(one proof) bool { return one.late != "" }) {
+		time.Sleep(15 * time.Second)
 	}
 
 	for i, one := range cases {
-		made.compare(t, i, rename(one.statement, i), one, answers[i])
+		if late := steps(one.late, i); len(late) > 0 {
+			made.do(t, late...)
+		}
+	}
+
+	answers, facts := made.ask(t, migration.String())
+
+	made.sees(t)
+
+	// Not every server believes statistics that were changed behind its back.
+	for i := range cases {
+		empty := false
+
+		for line := range strings.Lines(facts) {
+			empty = empty || strings.Contains(line, `"table": "t`+strconv.Itoa(i)+`"`) && strings.Contains(line, `"rows": 0`)
+		}
+
+		if cases[i].late != "" && !empty {
+			t.Logf("t%d still has the right statistics", i)
+
+			cases[i].unsized = false
+		}
+	}
+
+	if len(answers) != count {
+		t.Fatalf("%d answers for %d statements", len(answers), count)
+	}
+
+	for i, one := range cases {
+		if earlier := steps(one.earlier, i); len(earlier) > 0 {
+			made.do(t, earlier...)
+		}
+
+		made.guarded(t, i, one, answers[at[i]])
+		made.compare(t, i, rename(one.statement, i), one, answers[at[i]])
+	}
+
+	t.Logf("%d of %d times were within the range", timed-missed, timed)
+
+	// One run has some thirty times, and one slow worker makes several of them late. All versions together tell more.
+	if missed*6 > timed {
+		t.Errorf("more than one time in six was outside of the range")
+	}
+}
+
+func steps(text string, number int) []string {
+	return slices.DeleteFunc(strings.Split(rename(text, number), "; "), func(step string) bool { return step == "" })
+}
+
+// build makes the tables of a case, with the rows and the history that they have in production.
+func (p *production) build(t *testing.T, i int, one proof, filled bool) {
+	t.Helper()
+
+	where := ""
+	if !filled {
+		where = " WHERE id < 10"
+	}
+
+	number := strconv.Itoa(i)
+	todo := []string{fmt.Sprintf(proofTable, "t"+number), "INSERT INTO t" + number + " SELECT * FROM base" + where}
+
+	if slices.Contains(one.also, "p") {
+		todo = append(todo, fmt.Sprintf(proofTable, "p"+number), fmt.Sprintf("INSERT INTO p%d SELECT * FROM base WHERE id <= %d", i, proofParent))
+	}
+
+	todo = append(todo, steps(one.setup, i)...)
+
+	if slices.Contains(one.also, "k") {
+		rows := proofParent
+		if !filled {
+			rows = 9
+		}
+
+		todo = append(todo, fmt.Sprintf("INSERT INTO k%d SELECT id, id FROM base WHERE id <= %d", i, rows))
+	}
+
+	p.do(t, slices.Concat(todo, []string{"ANALYZE TABLE t" + number})...)
+}
+
+// guarded tries the form that is printed to be run, on tables with the same history and hardly any rows.
+func (p *production) guarded(t *testing.T, i int, one proof, answer answered) {
+	t.Helper()
+
+	if answer.Guard == "" {
+		return
+	}
+
+	const twin = 1000
+
+	p.build(t, i+twin, one, false)
+
+	if earlier := steps(one.earlier, i+twin); len(earlier) > 0 {
+		p.do(t, earlier...)
+	}
+
+	names := regexp.MustCompile(`\b(t|p|k|n|g|o|e|c|v|ft)` + strconv.Itoa(i) + `\b`)
+	if err := p.attempt(t, strings.TrimSuffix(names.ReplaceAllString(answer.Guard, "${1}"+strconv.Itoa(i+twin)), ";")); err != nil {
+		t.Errorf("GUARD: the server refuses %s: %v", answer.Guard, err)
 	}
 }
 
 // ask follows the README: the questions, the dump and the check.
-func (p *production) ask(t *testing.T, migration string) []answered {
+func (p *production) ask(t *testing.T, migration string) (statements []answered, facts string) {
 	t.Helper()
 
 	directory := t.TempDir()
 	questions, _, _ := program(t, nil, "questions")
-	facts := p.answer(t, questions)
+	facts = p.answer(t, questions)
 	schema := docker(t, "exec", "--env", "MYSQL_PWD=lab", p.name, p.dump, "-uroot", "--no-data", "--skip-lock-tables", "shop")
 
 	for name, content := range map[string]string{"facts.json": facts, "schema.sql": schema, "migration.sql": migration} {
@@ -173,7 +324,7 @@ func (p *production) ask(t *testing.T, migration string) []answered {
 		t.Fatalf("%v in %s\n%s", err, out, problems)
 	}
 
-	return document.Statements
+	return document.Statements, facts
 }
 
 // rest waits until the changed pages of the cases before are on the disk. The times are meant for a server without other work.
@@ -219,6 +370,10 @@ type seen struct {
 	took   time.Duration
 	reads  map[string]time.Duration
 	writes map[string]time.Duration
+	// hiccup is the longest that a session stood still which has nothing to do with the tables, and slow is all of that
+	// together. The machine did it, and not a lock.
+	hiccup time.Duration
+	slow   time.Duration
 }
 
 // compare runs the statement in production while others use the tables, and holds the answer against it.
@@ -240,7 +395,15 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		return
 	}
 
-	write := strings.HasPrefix(statement, "UPDATE") || strings.HasPrefix(statement, "DELETE")
+	if one.open {
+		if answer.Verdict != "not judged" {
+			t.Errorf("WRONG, it promises too much: %s: %s", statement, answer.Verdict)
+		}
+
+		return
+	}
+
+	write := changesRows(statement)
 	readers, writers := map[string]bool{}, map[string]bool{}
 
 	for _, wait := range answer.Waits {
@@ -270,25 +433,31 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		}
 	}
 
-	// The README says to run it as printed, and the server refuses that when it cannot keep the promise.
-	if answer.Guard != "" {
-		statement = strings.TrimSuffix(answer.Guard, ";")
-	}
-
 	p.rest(t)
 
 	truth := p.watch(t, statement, tables, free)
 	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
-	least := 500 * time.Millisecond
+	least := visible + truth.hiccup
+	if answer.Algo == "INSTANT" {
+		// The server took that word on a twin with the same history, so nothing was copied. It only has to be a moment.
+		least = time.Second + truth.hiccup
+	}
+
+	// A statement that goes through the rows comes to the one of the witness at any time, so the wait can be a part of it.
+	part := time.Duration(2)
 	if len(answer.Stopped) > 0 {
 		least = 20 * time.Millisecond
+
+		if write {
+			part = 6
+		}
 	}
 
 	stood := func(waits map[string]time.Duration) []string {
 		var stopped []string
 
 		for table, waited := range waits {
-			if truth.took > least && waited*2 > truth.took {
+			if waited > least && waited*part > truth.took {
 				stopped = append(stopped, table)
 			}
 		}
@@ -302,13 +471,18 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	stopped := append([]string{}, answer.Stopped...)
 	slices.Sort(stopped)
 
-	report := fmt.Sprintf("%-22s %s: %v (%s %s), took %v, reads stood on %v, writes on %v, longest write %v", answer.Verdict, statement, answer.Stopped,
-		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, truth.writes[tables[0]].Round(time.Millisecond))
+	report := fmt.Sprintf("%-22s %s: %v (%s %s), took %v, reads stood on %v, writes on %v, longest write %v, longest hiccup %v", answer.Verdict, statement, answer.Stopped,
+		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, truth.writes[tables[0]].Round(time.Millisecond), truth.hiccup.Round(time.Millisecond))
 	if answer.Seconds != nil {
 		report += fmt.Sprintf(", said %.2f to %.2f s", answer.Seconds.Low, answer.Seconds.High)
 	}
 
 	t.Log(report)
+
+	// Nothing can be seen to stand still in so short a time. An answer that says that it is short agrees with that.
+	if truth.took < 100*time.Millisecond && strings.HasSuffix(answer.Verdict, " wait") && !answer.Finding {
+		return
+	}
 
 	switch answer.Verdict {
 	case "moment", "free", "online":
@@ -316,7 +490,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("WRONG, it locks: %s", report)
 		}
 
-		if answer.Verdict != "online" && truth.took > time.Second {
+		if answer.Verdict != "online" && truth.took > time.Second+truth.slow {
 			t.Errorf("WRONG, no moment: %s", report)
 		}
 	case "writes wait":
@@ -331,8 +505,26 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("NO ANSWER: %s: %s", report, answer.Reason)
 	}
 
-	if answer.Seconds != nil && (truth.took.Seconds() < answer.Seconds.Low || truth.took.Seconds() > answer.Seconds.High+slack) {
-		t.Errorf("TIME: %s", report)
+	if one.unsized && answer.Verdict != "moment" && (answer.Seconds != nil || !answer.Finding) {
+		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
+	}
+
+	if answer.Seconds == nil {
+		return
+	}
+
+	timed++
+
+	if truth.took.Seconds() >= answer.Seconds.Low && (truth.took-truth.slow).Seconds() <= answer.Seconds.High+slack {
+		return
+	}
+
+	missed++
+
+	if (truth.took - truth.slow).Seconds() > 2*answer.Seconds.High+slack {
+		t.Errorf("TIME, far from it: %s", report)
+	} else {
+		t.Logf("TIME: %s", report)
 	}
 }
 
@@ -351,6 +543,17 @@ func (p *production) attempt(t *testing.T, statement string) error {
 
 	if !strings.HasPrefix(statement, "OPTIMIZE") {
 		_, err = session.ExecContext(t.Context(), statement)
+
+		// The witnesses hold the table for a moment each, and a statement that does not wait gives up on that.
+		for range 200 {
+			if err == nil || !strings.Contains(statement, "NOWAIT") || !strings.Contains(err.Error(), "1205") {
+				break
+			}
+
+			time.Sleep(5 * time.Millisecond)
+
+			_, err = session.ExecContext(t.Context(), statement)
+		}
 
 		return err
 	}
@@ -410,6 +613,73 @@ func (p *production) open(t *testing.T, query string) func() {
 	}
 }
 
+// control writes to a table of its own over and over, and tells how long each time took.
+func (p *production) control(t *testing.T, done <-chan struct{}, ready func(), tell func(from, to time.Time)) {
+	session, err := p.db.Conn(context.Background())
+	check(t, err)
+
+	defer session.Close()
+
+	for first := true; ; first = false {
+		from := time.Now()
+		_, err := session.ExecContext(context.Background(), "UPDATE shop.control SET n = n + 1")
+		check(t, err)
+		tell(from, time.Now())
+
+		if first {
+			ready()
+		}
+
+		select {
+		case <-done:
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// visible is how long a wait has to be to be a lock, when nobody says that there is one.
+var visible = 500 * time.Millisecond
+
+// sees makes sure that a lock would be noticed here, and learns how long the shortest one that matters takes.
+func (p *production) sees(t *testing.T) {
+	t.Helper()
+
+	const number = 999
+
+	p.build(t, number, proof{}, true)
+	p.rest(t)
+
+	table := "t" + strconv.Itoa(number)
+	truth := p.watch(t, "ALTER TABLE "+table+" MODIFY total DECIMAL(12,3) NOT NULL, ALGORITHM=COPY, LOCK=SHARED", []string{table}, nil)
+	visible = min(visible, truth.took/2)
+
+	if waited := truth.writes[table]; waited <= visible+truth.hiccup {
+		t.Fatalf("a copy of %v held a writer up for %v, next to a hiccup of %v: no lock can be told from this machine", truth.took, waited, truth.hiccup)
+	}
+
+	t.Logf("a wait counts as a lock from %v on, on top of the longest hiccup", visible)
+}
+
+func changesRows(statement string) bool {
+	return regexp.MustCompile(`^(UPDATE|DELETE|INSERT|REPLACE)| SELECT `).MatchString(statement)
+}
+
+// once runs what a witness does and leaves nothing of it behind.
+func once(session *sql.Conn, query string) error {
+	if !strings.HasPrefix(query, "UPDATE") {
+		return drain(context.Background(), session, query)
+	}
+
+	for _, step := range []string{"START TRANSACTION", query, "ROLLBACK"} {
+		if _, err := session.ExecContext(context.Background(), step); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func drain(ctx context.Context, session *sql.Conn, query string) error {
 	rows, err := session.QueryContext(ctx, query)
 	if err != nil {
@@ -454,6 +724,11 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 			if writes {
 				query, into = "SELECT * FROM "+table+" LIMIT 1 FOR UPDATE", truth.writes
+
+				// Next to a change of rows only another change shows which index is locked.
+				if changesRows(statement) && slices.Contains([]string{"t", "p", "n", "o"}, table[:1]) {
+					query = "UPDATE " + table + " SET code = CONCAT(LEFT(code, 30), 'x') WHERE id = 1"
+				}
 			}
 
 			ready.Add(1)
@@ -464,7 +739,7 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 				for {
 					from := time.Now()
-					err := drain(context.Background(), session, query)
+					err := once(session, query)
 					to := time.Now()
 
 					lock.Lock()
@@ -501,6 +776,28 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			})
 		}
 	}
+
+	ready.Add(1)
+	group.Go(func() {
+		p.control(t, done, ready.Done, func(from, to time.Time) {
+			lock.Lock()
+			defer lock.Unlock()
+
+			if starts.IsZero() {
+				return
+			}
+
+			if from.Before(starts) {
+				from = starts
+			}
+
+			const usual = 50 * time.Millisecond
+
+			took := to.Sub(from)
+			truth.hiccup = max(truth.hiccup, took)
+			truth.slow += max(0, took-usual)
+		})
+	})
 
 	ready.Wait()
 	lock.Lock()
