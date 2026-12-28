@@ -162,7 +162,7 @@ func TestProveAnswers(t *testing.T) {
 	}
 
 	made := produce(t, image)
-	made.do(t, "CREATE TABLE digits (d INT)", "INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+	made.do(t, "CREATE TABLE control (n INT)", "INSERT INTO control VALUES (0)", "CREATE TABLE digits (d INT)", "INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
 		fmt.Sprintf(proofTable, "base"), fmt.Sprintf(`INSERT INTO base SELECT n + 1, 1 + n %% %d, n %% 1000, 1 + n %% 3, LEFT(SHA2(n, 256), 32), LEFT(SHA2(n + 1, 256), 30), '2020-01-01' + INTERVAL n MINUTE
 		FROM (SELECT a.d + 10 * b.d + 100 * c.d + 1000 * d.d + 10000 * e.d + 100000 * f.d AS n FROM digits a, digits b, digits c, digits d, digits e, digits f) numbers
 		WHERE n < %d ORDER BY n`, proofParent, proofRows))
@@ -204,6 +204,8 @@ func TestProveAnswers(t *testing.T) {
 	}
 
 	answers, facts := made.ask(t, migration.String())
+
+	made.sees(t)
 
 	// Not every server believes statistics that were changed behind its back.
 	for i := range cases {
@@ -368,6 +370,10 @@ type seen struct {
 	took   time.Duration
 	reads  map[string]time.Duration
 	writes map[string]time.Duration
+	// hiccup is the longest that a session stood still which has nothing to do with the tables, and slow is all of that
+	// together. The machine did it, and not a lock.
+	hiccup time.Duration
+	slow   time.Duration
 }
 
 // compare runs the statement in production while others use the tables, and holds the answer against it.
@@ -431,21 +437,27 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 
 	truth := p.watch(t, statement, tables, free)
 	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
-	least := 500 * time.Millisecond
+	least := visible + truth.hiccup
 	if answer.Algo == "INSTANT" {
 		// The server took that word on a twin with the same history, so nothing was copied. It only has to be a moment.
-		least = time.Second
+		least = time.Second + truth.hiccup
 	}
 
+	// A statement that goes through the rows comes to the one of the witness at any time, so the wait can be a part of it.
+	part := time.Duration(2)
 	if len(answer.Stopped) > 0 {
 		least = 20 * time.Millisecond
+
+		if write {
+			part = 6
+		}
 	}
 
 	stood := func(waits map[string]time.Duration) []string {
 		var stopped []string
 
 		for table, waited := range waits {
-			if truth.took > least && waited*2 > truth.took {
+			if waited > least && waited*part > truth.took {
 				stopped = append(stopped, table)
 			}
 		}
@@ -459,8 +471,8 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	stopped := append([]string{}, answer.Stopped...)
 	slices.Sort(stopped)
 
-	report := fmt.Sprintf("%-22s %s: %v (%s %s), took %v, reads stood on %v, writes on %v, longest write %v", answer.Verdict, statement, answer.Stopped,
-		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, truth.writes[tables[0]].Round(time.Millisecond))
+	report := fmt.Sprintf("%-22s %s: %v (%s %s), took %v, reads stood on %v, writes on %v, longest write %v, longest hiccup %v", answer.Verdict, statement, answer.Stopped,
+		answer.Algo, answer.Lock, truth.took.Round(time.Millisecond), reads, writes, truth.writes[tables[0]].Round(time.Millisecond), truth.hiccup.Round(time.Millisecond))
 	if answer.Seconds != nil {
 		report += fmt.Sprintf(", said %.2f to %.2f s", answer.Seconds.Low, answer.Seconds.High)
 	}
@@ -473,7 +485,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("WRONG, it locks: %s", report)
 		}
 
-		if answer.Verdict != "online" && truth.took > time.Second {
+		if answer.Verdict != "online" && truth.took > time.Second+truth.slow {
 			t.Errorf("WRONG, no moment: %s", report)
 		}
 	case "writes wait":
@@ -498,13 +510,13 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 
 	timed++
 
-	if truth.took.Seconds() >= answer.Seconds.Low && truth.took.Seconds() <= answer.Seconds.High+slack {
+	if truth.took.Seconds() >= answer.Seconds.Low && (truth.took-truth.slow).Seconds() <= answer.Seconds.High+slack {
 		return
 	}
 
 	missed++
 
-	if truth.took.Seconds() > 2*answer.Seconds.High+slack {
+	if (truth.took - truth.slow).Seconds() > 2*answer.Seconds.High+slack {
 		t.Errorf("TIME, far from it: %s", report)
 	} else {
 		t.Logf("TIME: %s", report)
@@ -594,6 +606,54 @@ func (p *production) open(t *testing.T, query string) func() {
 		_, err := session.ExecContext(context.Background(), "ROLLBACK")
 		check(t, errors.Join(err, session.Close()))
 	}
+}
+
+// control writes to a table of its own over and over, and tells how long each time took.
+func (p *production) control(t *testing.T, done <-chan struct{}, ready func(), tell func(from, to time.Time)) {
+	session, err := p.db.Conn(context.Background())
+	check(t, err)
+
+	defer session.Close()
+
+	for first := true; ; first = false {
+		from := time.Now()
+		_, err := session.ExecContext(context.Background(), "UPDATE shop.control SET n = n + 1")
+		check(t, err)
+		tell(from, time.Now())
+
+		if first {
+			ready()
+		}
+
+		select {
+		case <-done:
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// visible is how long a wait has to be to be a lock, when nobody says that there is one.
+var visible = 500 * time.Millisecond
+
+// sees makes sure that a lock would be noticed here, and learns how long the shortest one that matters takes.
+func (p *production) sees(t *testing.T) {
+	t.Helper()
+
+	const number = 999
+
+	p.build(t, number, proof{}, true)
+	p.rest(t)
+
+	table := "t" + strconv.Itoa(number)
+	truth := p.watch(t, "ALTER TABLE "+table+" MODIFY total DECIMAL(12,3) NOT NULL, ALGORITHM=COPY, LOCK=SHARED", []string{table}, nil)
+	visible = min(visible, truth.took/2)
+
+	if waited := truth.writes[table]; waited <= visible+truth.hiccup {
+		t.Fatalf("a copy of %v held a writer up for %v, next to a hiccup of %v: no lock can be told from this machine", truth.took, waited, truth.hiccup)
+	}
+
+	t.Logf("a wait counts as a lock from %v on, on top of the longest hiccup", visible)
 }
 
 func changesRows(statement string) bool {
@@ -711,6 +771,28 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			})
 		}
 	}
+
+	ready.Add(1)
+	group.Go(func() {
+		p.control(t, done, ready.Done, func(from, to time.Time) {
+			lock.Lock()
+			defer lock.Unlock()
+
+			if starts.IsZero() {
+				return
+			}
+
+			if from.Before(starts) {
+				from = starts
+			}
+
+			const usual = 50 * time.Millisecond
+
+			took := to.Sub(from)
+			truth.hiccup = max(truth.hiccup, took)
+			truth.slow += max(0, took-usual)
+		})
+	})
 
 	ready.Wait()
 	lock.Lock()
