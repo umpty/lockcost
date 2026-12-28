@@ -13,6 +13,9 @@ on:
       case:
         description: only the changes that contain this text
         required: false
+      locks:
+        description: write out the locks and the waiting statements while each runs
+        required: false
 
 permissions:
   contents: read
@@ -43,3 +46,4 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
           CASE: ${{ inputs.case }}
+          LOCKCOST_LOCKS: ${{ inputs.locks }}

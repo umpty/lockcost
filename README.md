@@ -61,7 +61,7 @@ The questions need a user with `SELECT` and `PROCESS`. They change nothing, wait
 lockcost check --server mariadb:11.8.10 --schema schema.sql migration.sql
 ```
 
-`--server mysql://user@host:port` uses an empty server of yours instead of Docker, with the password in `LOCKCOST_PASSWORD`. It refuses a server that holds databases, has replicas or belongs to a cluster. It only removes the databases that it made itself. Before it drops anything it looks whether that is still what it made, and not another table, view, trigger, routine or event, also one with the same name. If it is not, the run stops, the database stays, and the message says what to look at and how to remove it. So does the next run, also after one that was killed. `lockcost check --help` describes every option.
+`--server mysql://user@host:port` uses an empty server of yours instead of Docker, with the password in `LOCKCOST_PASSWORD`. It refuses a server that holds databases, has replicas or belongs to a cluster. It only removes the databases that it made itself. Before it drops anything it looks whether that is still what it made, and not another table, view, trigger, routine or event, also one with the same name. If it is not, the run stops, the database stays, and the message says what to look at and how to remove it. So does the next run, also after one that was killed. A change by somebody else in the moment between its last look and the drop is not noticed. `lockcost check --help` describes every option.
 
 The account needs these rights, and a run says at once which of them are missing:
 
