@@ -281,13 +281,18 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 		return nil, nil, err
 	}
 
+	// A wait for a row that nothing can end while this session holds a table is given up soon. The wait goes on in the next try.
+	if err = each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
+		return nil, nil, errors.Join(err, session.Close())
+	}
+
 	act := reader(about.table)
 	if about.writes {
 		act, err = l.writer(ctx, session, about.table, others)
 	}
 
 	if err == nil {
-		err = act.act(ctx, session)
+		_, err = act.act(ctx, session)
 	}
 
 	if err != nil {
@@ -298,10 +303,22 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 }
 
 func (b *beats) pulse(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
+	var waiting time.Time
+
 	for ctx.Err() == nil {
 		about.from = time.Now()
-		err := act.act(context.WithoutCancel(ctx), session)
+		gaveUp, err := act.act(context.WithoutCancel(ctx), session)
 		about.to = time.Now()
+
+		// Waits that the server gave up one after the other are one wait.
+		if !waiting.IsZero() {
+			about.from = waiting
+		}
+
+		waiting = time.Time{}
+		if gaveUp {
+			waiting = about.from
+		}
 
 		b.lock.Lock()
 		b.slow = append(b.slow, *about)

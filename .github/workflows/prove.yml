@@ -6,6 +6,13 @@ on:
   schedule:
     - cron: "23 4 * * 4"
   workflow_dispatch:
+    inputs:
+      image:
+        description: one image instead of all
+        required: false
+      case:
+        description: only the changes that contain this text
+        required: false
 
 permissions:
   contents: read
@@ -23,21 +30,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        image:
-          - mysql:5.7.44
-          - mysql:8.0.28
-          - mysql:8.0.46
-          - mysql:8.4.13
-          - mysql:9.7.4
-          - mysql:26.10.0
-          - percona/percona-server:8.4.13-13
-          - mariadb:10.5.29
-          - mariadb:10.6.28
-          - mariadb:10.11.20
-          - mariadb:11.4.14
-          - mariadb:11.8.10
-          - mariadb:12.3.4
-          - mariadb:13.1.2
+        image: ${{ fromJSON(inputs.image && format('["{0}"]', inputs.image) || '["mysql:5.7.44","mysql:8.0.28","mysql:8.0.46","mysql:8.4.13","mysql:9.7.4","mysql:26.10.0","percona/percona-server:8.4.13-13","mariadb:10.5.29","mariadb:10.6.28","mariadb:10.11.20","mariadb:11.4.14","mariadb:11.8.10","mariadb:12.3.4","mariadb:13.1.2"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +39,7 @@ jobs:
         with:
           go-version-file: .go-version
           cache: false
-      - run: make prove IMAGE="$IMAGE"
+      - run: make prove IMAGE="$IMAGE" CASE="$CASE"
         env:
           IMAGE: ${{ matrix.image }}
+          CASE: ${{ inputs.case }}

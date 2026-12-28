@@ -358,6 +358,7 @@ type answered struct {
 	Stopped []string  `json:"stopped"`
 	Finding bool      `json:"finding"`
 	Reason  string    `json:"reason"`
+	Why     string    `json:"why"`
 	Lock    string    `json:"lock"`
 	Algo    string    `json:"algorithm"`
 	Guard   string    `json:"guard"`

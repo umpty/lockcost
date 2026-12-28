@@ -591,6 +591,10 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		report += fmt.Sprintf(", said %.2f to %.2f s", answer.Seconds.Low, answer.Seconds.High)
 	}
 
+	if answer.Why != "" {
+		report += ", because " + answer.Why
+	}
+
 	t.Log(report)
 
 	// Nothing can be seen to stand still in so short a time. An answer that says that it is short agrees with that.

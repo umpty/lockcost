@@ -3,9 +3,11 @@ package main_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -292,5 +294,32 @@ func afterARestart(t *testing.T, made *production, laboratory *lab.Lab) {
 
 	if left == 0 && err != nil {
 		t.Errorf("everything is gone, and the message says: %v", err)
+	}
+}
+
+// A delete of a parent that a copy of its child is about to finish holds up the copy, while the copy holds up the delete.
+func TestLeavesNoLockUpNextToTheDeleteOfAParent(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	stage <- struct{}{}
+
+	t.Cleanup(func() { <-stage })
+
+	directory := t.TempDir()
+	schema := save(t, directory, "schema.sql", "CREATE TABLE p (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20));\n"+
+		"CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, total DECIMAL(10,2) NOT NULL, KEY (user_id), CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id));\n")
+	migration := save(t, directory, "migration.sql", "ALTER TABLE t MODIFY total DECIMAL(12,3) NOT NULL;\n")
+
+	out, problems, code := program(t, nil, checks, "--json", serverOption, "mysql:9.7.4", schemaOption, schema, migration)
+	if code != 1 {
+		t.Fatalf("exit %d: %s", code, problems)
+	}
+
+	var document answers
+	check(t, json.Unmarshal([]byte(out), &document))
+
+	if len(document.Statements) != 1 || document.Statements[0].Verdict != waits || !slices.Equal(slices.Sorted(slices.Values(document.Statements[0].Stopped)), []string{"p", "t"}) {
+		t.Errorf("%+v", document.Statements)
 	}
 }
