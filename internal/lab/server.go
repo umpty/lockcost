@@ -158,7 +158,7 @@ func (s *Server) start(ctx context.Context, options *Options) (*url.URL, error) 
 		"run", "--detach", "--pull", "never", "--name", s.container, "--label", label, "--publish", "127.0.0.1::3306", "--cpus", "2", "--memory", "1g", "--pids-limit", "500",
 		setting, "MYSQL_ROOT_PASSWORD", setting, "MARIADB_ROOT_PASSWORD", setting, "MYSQL_ROOT_HOST", "--entrypoint", "sh", options.Server, "-c",
 		`exec timeout ` + lifetime + ` "$(command -v docker-entrypoint.sh || echo /docker-entrypoint.sh)" "$@"`, "sh",
-		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin",
+		"--performance-schema=ON", "--loose-innodb-buffer-pool-chunk-size=1M", "--skip-log-bin", "--loose-innodb-log-buffer-size=8M", "--loose-max-connections=80",
 	}
 
 	for _, name := range slices.Sorted(keys(options.Settings)) {
@@ -209,7 +209,7 @@ func (s *Server) published(ctx context.Context) (string, error) {
 func (s *Server) runs(ctx context.Context) bool {
 	running, err := output(docker(ctx, "inspect", "--format", "{{.State.Running}}", s.container))
 
-	return err == nil && running == "true"
+	return err == nil && running == yes
 }
 
 // fetch gets the image when it is not there yet.
@@ -303,7 +303,7 @@ func (s *Server) connect(ctx context.Context, address *url.URL) error {
 	config.Logger = log.New(io.Discard, "", 0)
 	// Some sessions have nothing to do for long, and one of them holds the claim. And while some of them hold tables on
 	// purpose, a change that somebody else asks for makes every later look at those tables wait behind it. That ends.
-	config.Params = map[string]string{"wait_timeout": "86400", "lock_wait_timeout": "30"}
+	config.Params = map[string]string{"wait_timeout": "86400", "lock_wait_timeout": "120"}
 
 	if address.Scheme == "mysqls" {
 		config.TLSConfig = "true"
@@ -439,4 +439,24 @@ func (s *Server) stop(ctx context.Context) error {
 	err := s.clean(ctx)
 
 	return errors.Join(err, s.pool.Close())
+}
+
+const yes = "true"
+
+// ErrMemory says why a scratch server that Docker started is gone.
+var ErrMemory = errors.New("the scratch server ran out of its memory (1 GB) and was stopped. Give Docker more memory, or name a server of your own with --server mysql://")
+
+// Memory tells that the server ran out of memory, when that is why a session of it broke.
+func (s *Server) Memory(ctx context.Context, err error) error {
+	if err == nil || !s.Own || s.container == "" || !strings.Contains(err.Error(), "invalid connection") && !strings.Contains(err.Error(), "bad connection") &&
+		!strings.Contains(err.Error(), "connection refused") && !strings.Contains(err.Error(), "EOF") {
+		return err
+	}
+
+	killed, inspected := output(docker(context.WithoutCancel(ctx), "inspect", "--format", "{{.State.OOMKilled}}", s.container))
+	if inspected != nil || strings.TrimSpace(killed) != yes {
+		return err
+	}
+
+	return ErrMemory
 }

@@ -87,6 +87,27 @@ func proofs() []proof {
 		{statement: "RENAME TABLE t TO n"},
 		{statement: "TRUNCATE TABLE t"},
 		{statement: "DROP TABLE t"},
+		{
+			setup:     child + " ON DELETE CASCADE; CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup: "CREATE TABLE o LIKE base; INSERT INTO o SELECT * FROM base WHERE id <= 5000; " +
+				"ALTER TABLE p ADD CONSTRAINT c FOREIGN KEY (user_id) REFERENCES o (id) ON DELETE CASCADE; " + child + " ON DELETE CASCADE; " +
+				"CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup: "CREATE TABLE e LIKE base; INSERT INTO e SELECT * FROM base WHERE id <= 5000; CREATE TABLE o LIKE base; INSERT INTO o SELECT * FROM base WHERE id <= 5000; " +
+				"ALTER TABLE o ADD CONSTRAINT g FOREIGN KEY (user_id) REFERENCES e (id) ON DELETE CASCADE; " +
+				"ALTER TABLE p ADD CONSTRAINT c FOREIGN KEY (user_id) REFERENCES o (id) ON DELETE CASCADE; " + child + " ON DELETE CASCADE; " +
+				"CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup:     child + " ON DELETE CASCADE; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE)",
+			statement: "DROP TABLE k", also: []string{"p", "k"},
+		},
 		{statement: "UPDATE t SET total = total + 1"},
 		{statement: "DELETE FROM t WHERE note = 'nothing'"},
 	}...)
@@ -810,26 +831,22 @@ func once(session *sql.Conn, query string) error {
 	return nil
 }
 
-// undone makes a change and takes it back. That others refer to the row is an answer too. It says whether the server gave up waiting.
-func undone(session *sql.Conn, change string) (gaveUp bool, err error) {
-	if _, err = session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
-		return false, err
+// undone makes a change and takes it back. That others refer to the row is an answer too.
+func undone(session *sql.Conn, change string) error {
+	if _, err := session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
+		return err
 	}
 
 	_, changed := session.ExecContext(context.Background(), change)
-	if _, err = session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
-		return false, err
+	if _, err := session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		return err
 	}
 
 	if changed != nil && (strings.Contains(changed.Error(), "1451") || strings.Contains(changed.Error(), "1213")) {
-		return false, nil
+		return nil
 	}
 
-	if isGivenUp(changed) {
-		return true, nil
-	}
-
-	return false, changed
+	return changed
 }
 
 // show writes out which statements wait and which locks are held, a few times while a statement runs.
@@ -866,11 +883,6 @@ func (p *production) show(t *testing.T, statement string, done chan struct{}) {
 
 		t.Logf("LOCKS next to %s:\n%s", statement, strings.Join(lines, "\n"))
 	}
-}
-
-// isGivenUp tells a wait that the server stopped, or a deadlock that it ended, and that the witness tries again after.
-func isGivenUp(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "1205") || strings.Contains(err.Error(), "1213"))
 }
 
 func drain(ctx context.Context, session *sql.Conn, query string) error {
@@ -912,10 +924,6 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			_, err = session.ExecContext(t.Context(), "USE shop")
 			check(t, err)
 
-			// A wait for a lock that nothing can end while this session holds a table is given up soon, and goes on in the next try.
-			_, err = session.ExecContext(t.Context(), "SET SESSION innodb_lock_wait_timeout = 1")
-			check(t, err)
-
 			query := "SELECT * FROM " + table + " LIMIT 1"
 			into := truth.reads
 
@@ -945,37 +953,16 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 				first := true
 
-				var waiting time.Time
-
 				for {
 					from := time.Now()
 					err := once(session, query)
-
-					gaveUp := isGivenUp(err)
-					if gaveUp {
-						err = nil
-					}
-
 					for _, step := range more {
 						if err == nil {
-							var gave bool
-
-							gave, err = undone(session, step)
-							gaveUp = gaveUp || gave
+							err = undone(session, step)
 						}
 					}
 
 					to := time.Now()
-
-					// A wait that the server gave up and that goes on at once is one wait.
-					if !waiting.IsZero() {
-						from = waiting
-					}
-
-					waiting = time.Time{}
-					if gaveUp {
-						waiting = from
-					}
 
 					lock.Lock()
 					if !starts.IsZero() {

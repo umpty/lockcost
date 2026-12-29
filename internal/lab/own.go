@@ -19,6 +19,11 @@ import (
 // belongs to this run but what it made: each database is noted before it is made, everything in it is told from another
 // one with the same name, and nothing else is ever dropped.
 
+const (
+	instrumentNote = "instrument:"
+	on             = "YES"
+)
+
 // What makes a run stop, because somebody else uses the server.
 var (
 	ErrForeign = errors.New("somebody else uses this server")
@@ -99,11 +104,11 @@ func (s *Server) alone(ctx context.Context) error {
 		return nil
 	}
 
-	if err := errors.Join(s.unseen(ctx), s.unfollowed(ctx)); err != nil {
+	if err := s.allowedTo(ctx); err != nil {
 		return err
 	}
 
-	return s.allowedTo(ctx)
+	return errors.Join(s.unseen(ctx), s.unfollowed(ctx))
 }
 
 // allowedTo names every right that is missing at once. Without them a database of somebody else could go unnoticed.
@@ -115,7 +120,7 @@ func (s *Server) allowedTo(ctx context.Context) error {
 
 	var variables []string
 	if !s.Dialect.MariaDB && s.Dialect.Version >= eight {
-		variables = []string{"SYSTEM_VARIABLES_ADMIN"}
+		variables = []string{"SESSION_VARIABLES_ADMIN"}
 	}
 
 	if missing := lacking(grants, variables...); len(missing) > 0 {
@@ -145,7 +150,7 @@ func (s *Server) grants(ctx context.Context) ([]string, error) {
 }
 
 // lacking returns which of the needed rights on everything are in none of these grants. SUPER is for triggers and routines
-// on a server that keeps a binary log, and MySQL 8 wants SYSTEM_VARIABLES_ADMIN for the settings that it makes.
+// on a server that keeps a binary log, and MySQL 8 wants SESSION_VARIABLES_ADMIN for the settings of its session (SYSTEM_VARIABLES_ADMIN does too).
 func lacking(grants []string, more ...string) []string {
 	var given []string
 
@@ -167,7 +172,9 @@ func lacking(grants []string, more ...string) []string {
 		"CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE", "ALTER ROUTINE", "EVENT", "TRIGGER", "SUPER",
 	}, more)
 
-	return slices.DeleteFunc(needed, func(right string) bool { return slices.Contains(given, right) })
+	return slices.DeleteFunc(needed, func(right string) bool {
+		return slices.Contains(given, right) || right == "SESSION_VARIABLES_ADMIN" && slices.Contains(given, "SYSTEM_VARIABLES_ADMIN")
+	})
 }
 
 // unseen refuses a server with databases that the user has no rights on. InnoDB lists the tables of all.
@@ -200,9 +207,43 @@ func (s *Server) left(ctx context.Context, there []string) error {
 		return nil //nolint:nilerr // it counts as any other database
 	}
 
-	made = slices.DeleteFunc(made, func(schema string) bool { return !slices.Contains(there, schema) })
+	was := ""
 
-	return fmt.Errorf("%w. Look whether anybody used them since, and then: %s", ErrKilled, drops(append(made, helperSchema)))
+	made = slices.DeleteFunc(made, func(name string) bool {
+		if value, is := strings.CutPrefix(name, instrumentNote); is {
+			was = value
+
+			return true
+		}
+
+		return !slices.Contains(there, name)
+	})
+
+	return fmt.Errorf("%w. Look whether anybody used them since, and then: %s%s", ErrKilled, drops(append(made, helperSchema)), s.switchedBack(ctx, was))
+}
+
+// switchedBack puts the watching of locks back as the run that was killed found it, and says so.
+func (s *Server) switchedBack(ctx context.Context, was string) string {
+	if was == "" {
+		return ""
+	}
+
+	// The note can be written by anybody who can write there.
+	if was != on && was != "NO" {
+		return ""
+	}
+
+	now, err := s.strings(ctx, "SELECT enabled FROM performance_schema.setup_instruments WHERE name = 'wait/lock/metadata/sql/mdl'")
+	if err != nil || len(now) != 1 || now[0] == was {
+		return ""
+	}
+
+	if _, err := s.pool.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET enabled = ? WHERE name = 'wait/lock/metadata/sql/mdl'", was); err != nil {
+		return ". The instrument of metadata locks in performance_schema was switched on by that run and is still on: " +
+			"UPDATE performance_schema.setup_instruments SET enabled = '" + was + "' WHERE name = 'wait/lock/metadata/sql/mdl';"
+	}
+
+	return ". The instrument of metadata locks in performance_schema was switched on by that run, and is " + was + " again"
 }
 
 // drops is what removes these databases.
@@ -334,8 +375,13 @@ func (s *Server) watchLocks(ctx context.Context) error {
 	}
 
 	s.instrument = before[0]
-	if s.instrument == "YES" {
+	if s.instrument == on {
 		return nil
+	}
+
+	// A run that is killed cannot switch it off again. The next one reads here how it was.
+	if _, err := s.keeper.ExecContext(ctx, "INSERT INTO "+notes+" VALUES (?)", instrumentNote+s.instrument); err != nil {
+		return fmt.Errorf("note how the locks were watched: %w", err)
 	}
 
 	if _, err := s.pool.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET enabled = 'YES'"+which); err != nil {
@@ -391,7 +437,7 @@ func (s *Server) clean(ctx context.Context) error {
 
 	var problems []error
 
-	if s.instrument != "" && s.instrument != "YES" {
+	if s.instrument != "" && s.instrument != on {
 		_, err := s.pool.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET enabled = ? WHERE name = 'wait/lock/metadata/sql/mdl'", s.instrument)
 		problems = append(problems, err)
 	}

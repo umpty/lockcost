@@ -67,10 +67,10 @@ The account needs these rights, and a run says at once which of them are missing
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, SUPER ON *.* TO lockcost;
-GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO lockcost;
+GRANT SESSION_VARIABLES_ADMIN ON *.* TO lockcost;
 ```
 
-The second line is for MySQL 8 and later. MariaDB and MySQL 5.7 do not know it. On MySQL 8.4, 9.7 and 26.10 each of the two was tried alone: `SUPER` is needed for triggers on a server with a binary log, and `SYSTEM_VARIABLES_ADMIN` for the settings. `SESSION_VARIABLES_ADMIN` does for the session settings, not for the size of the buffer.
+The second line is for MySQL 8 and later, and MariaDB and MySQL 5.7 do not know it. `SUPER` is for triggers on a server with a binary log, `SESSION_VARIABLES_ADMIN` for the settings of its own session. Each was tried alone on MySQL 8.4, 9.7 and 26.10. lockcost never changes a setting of the whole server on a server of yours. `EXECUTE` and `ALTER ROUTINE` made no difference in the migrations that were tried, and `EVENT` and `SHOW DATABASES` let it see what others made, which it needs to keep its hands off it.
 
 ### In a script
 
@@ -97,6 +97,8 @@ The second line is for MySQL 8 and later. MariaDB and MySQL 5.7 do not know it. 
 - Each statement is judged on the tables as the ones before it leave them. When one could not be carried out, those behind it about the same table are not judged either. After a `CALL`, `EXECUTE`, `LOCK TABLES` or a setting that is not carried out, nothing behind it is. `GET_LOCK` and `RELEASE_LOCK` do not count.
 - A new table counts as unused only while no trigger, view, foreign key, routine or event connects it to one in use. It knows the routines and events that are in the schema or the migration: `mysqldump` adds routines with `--routines`. One that puts its SQL together itself can reach every table.
 - The size of a table is not known any more after a trigger, a cascade or a function changed it.
+- When a table that is copied has a key to a table in use, the copy holds rows of that parent. On MySQL 9.7 and 26.10 a write to the parent then waits, holding the child open, while the copy waits for that write at its end. The server does not see that as a deadlock and ends it after `innodb_lock_wait_timeout`, 50 s by default, with reads of the child standing still. lockcost looks at the lock tables of the scratch server while it runs the change, and says so when it sees it, with the setting of production (`lockcost questions` asks for it) as the longest time. MySQL 8.4 and MariaDB 11.8 did not show it. The scratch server of MySQL 9 gets at most 100,000 rows for such a copy, because the server there needs about 2 KB of memory for each row; when it still runs out of its 1 GB, the answer says so.
+- Adding a foreign key names every table up the chain that a cascade leads from, measured on MySQL 8.4 and 9.7 and MariaDB 11.8 with three and four levels above the parent.
 - It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
 - Its answers are compared with what a server really does on MySQL 5.7, 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4 and MariaDB 10.5, 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
 - It does not judge Galera clusters and engines other than InnoDB. Aurora changes tables in its own way and needs an empty Aurora server with `--server`.

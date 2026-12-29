@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,11 @@ const (
 )
 
 // sizing says how large the tables are made for a measurement.
+const (
+	firstNine = 90000
+	keyedRows = 100000
+)
+
 type sizing struct {
 	table sqltext.Name
 	real  facts.Table
@@ -87,7 +93,21 @@ func (j *Judge) size(about *subject) *sizing {
 		chosen.rows = []int64{max(1, chosen.real.Rows/(largeBytes/smallBytes)), max(1, chosen.real.Rows)}
 	}
 
+	j.keyed(about, chosen)
+
 	return chosen
+}
+
+// keyed gives the scratch server fewer rows for a copy of a table with a key on MySQL 9. That takes memory for every row
+// (about 2 KB, measured on 9.7.4 and 26.10.0), and the server has 1 GB. The numbers are carried over to the size of production.
+func (j *Judge) keyed(about *subject, chosen *sizing) {
+	if j.lab.Dialect.MariaDB || j.lab.Dialect.Version < firstNine || len(about.around) == 0 {
+		return
+	}
+
+	for i := range chosen.rows {
+		chosen.rows[i] = max(1, min(chosen.rows[i], keyedRows))
+	}
 }
 
 func (j *Judge) buffer() int64 {
@@ -161,13 +181,36 @@ func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight,
 }
 
 // rowsHeld adds the tables in use of which the server said that the statement kept rows locked, such as the parent of a table
-// that is copied. Whoever changes those rows waits.
+// that is copied. Whoever changes those rows waits, and the copy waits for whoever got there first.
 func (j *Judge) rowsHeld(answer *Answer, about *subject, last *lab.Run) {
+	var parents []string
+
 	for _, other := range about.all() {
-		if j.isLive(other) && slices.Contains(last.Held, j.lab.Same(other)) {
-			answer.Stopped = add(answer.Stopped, other.Table)
+		if j.isLive(other) && slices.Contains(last.Held, j.lab.Same(other)) && !slices.Contains(about.targets, other) {
+			answer.Stopped, parents = add(answer.Stopped, other.Table), append(parents, other.Table)
 		}
 	}
+
+	if len(parents) == 0 || !last.LockedUp {
+		return
+	}
+
+	slices.Sort(parents)
+
+	wait, asked := j.facts.LockWait()
+	source := "set there"
+
+	if !asked {
+		source = "the default, it was not asked"
+	}
+
+	answer.Verdict, answer.Lockup = AllWait, time.Duration(wait)*time.Second
+	answer.Notes = append(answer.Notes, Note{
+		Code: "lockup",
+		Text: "reads may wait too: this change and edits of " + strings.Join(parents, " and ") + " can hold each other up for as long as innodb_lock_wait_timeout, " +
+			strconv.Itoa(wait) + " s (" + source + "), and then reads of " + answer.Statement.Read().Targets[0].Table + " stand still as well. " +
+			"Run it when nobody edits " + strings.Join(parents, " and ") + ", or lower innodb_lock_wait_timeout in the sessions that do",
+	})
 }
 
 // together adds the tables in use that stand still because a change of theirs needs one that does.
@@ -175,7 +218,7 @@ func (j *Judge) together(answer *Answer, about *subject) {
 	var deletes []string
 
 	// Only what the statement changes is locked. The others wait for that, and nobody waits for them.
-	first := slices.DeleteFunc(slices.Clone(about.targets), func(n sqltext.Name) bool { return !slices.Contains(answer.Stopped, n.Table) })
+	first := slices.DeleteFunc(slices.Concat(about.targets, about.added), func(n sqltext.Name) bool { return !slices.Contains(answer.Stopped, n.Table) })
 
 	for _, name := range first {
 		writers, parents := j.graph.held(j.lab.Same(name))
@@ -301,7 +344,7 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 		disk = max(disk, j.whole(answer, &size.real))
 	}
 
-	answer.Time = &Range{Low: span(seen.fastest(size) * lowEnd), High: span(busy + disk)}
+	answer.Time = &Range{Low: span(seen.fastest(size) * lowEnd), High: span(busy+disk) + answer.Lockup}
 	answer.Disk = size.disk(answer, float64(seen.grown)*large)
 }
 

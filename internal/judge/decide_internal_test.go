@@ -263,20 +263,47 @@ func TestDoesNotUseOldStatistics(t *testing.T) {
 	}
 }
 
+const relative = "parent"
+
 func TestNamesTheTablesOfWhichRowsWereHeld(t *testing.T) {
 	t.Parallel()
 
 	const ms = time.Millisecond
 
-	parent := sqltext.Name{Table: "parent"}
+	parent := sqltext.Name{Table: relative}
 	seen := took(200*ms, 800*ms, 0, 790*ms)
-	seen.runs[1].Held = []sqltext.Name{parent, {Table: "elsewhere"}}
+	seen.runs[1].Held, seen.runs[1].LockedUp = []sqltext.Name{parent, {Table: "elsewhere"}}, true
 
 	about := &subject{targets: []sqltext.Name{{Table: orders}}, around: []sqltext.Name{parent}}
 	answer := &Answer{Statement: one(t, addColumn)}
 	judging(nil).decide(answer, about, &word{clauses: sqltext.Clauses{Algorithm: byCopy, Lock: shared}, known: true}, seen)
 
-	if want := []string{orders, "parent"}; !slices.Equal(answer.Stopped, want) {
+	if want := []string{orders, relative}; !slices.Equal(answer.Stopped, want) {
 		t.Errorf("stopped %q, want %q", answer.Stopped, want)
+	}
+
+	told := slices.IndexFunc(answer.Notes, func(n Note) bool {
+		return strings.HasPrefix(n.Text, "reads may wait too: this change and edits of parent can hold each other up") && strings.Contains(n.Text, "50 s (the default, it was not asked)")
+	})
+	if answer.Verdict != AllWait || answer.Lockup != 50*time.Second || told < 0 {
+		t.Errorf("%s, %v, %+v", answer.Verdict, answer.Lockup, answer.Notes)
+	}
+}
+
+func TestSaysNothingOfALockupThatWasNotSeen(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	parent := sqltext.Name{Table: relative}
+	seen := took(200*ms, 800*ms, 0, 790*ms)
+	seen.runs[1].Held = []sqltext.Name{parent}
+
+	about := &subject{targets: []sqltext.Name{{Table: orders}}, around: []sqltext.Name{parent}}
+	answer := &Answer{Statement: one(t, addColumn)}
+	judging(nil).decide(answer, about, &word{clauses: sqltext.Clauses{Algorithm: byCopy, Lock: shared}, known: true}, seen)
+
+	if want := []string{orders, relative}; !slices.Equal(answer.Stopped, want) || answer.Verdict != WritesWait || answer.Lockup != 0 || len(answer.Notes) > 1 {
+		t.Errorf("%s on %q, %v, %+v", answer.Verdict, answer.Stopped, answer.Lockup, answer.Notes)
 	}
 }

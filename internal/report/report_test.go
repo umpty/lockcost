@@ -54,6 +54,10 @@ func locked(t *testing.T) *report.Report {
 				Statement: statement(t, "ALTER TABLE orders FORCE, LOCK=EXCLUSIVE"), Verdict: judge.AllWait, Stopped: []string{table},
 				Time: &judge.Range{Low: time.Millisecond, High: 2 * time.Millisecond},
 			},
+			{
+				Statement: statement(t, "ALTER TABLE orders MODIFY total BIGINT"), Verdict: judge.AllWait, Stopped: []string{table},
+				Notes: []judge.Note{{Code: "lockup", Text: "reads may wait too: they can hold each other up"}},
+			},
 		},
 	}
 }
@@ -85,8 +89,9 @@ func TestWritesTheReportForPeople(t *testing.T) {
 		"ok         locks no table that was there before\n",
 		"time       not known, because the size is not known\n",
 		"ok         short: reads and writes of orders stand still\n",
+		"LOCKS      writes to orders stand still, reads may too\n",
 		"A transaction was open for 3 min when production was asked\n",
-		"7 statements, 2 that lock for longer than 1s or fail, 1 not judged\n",
+		"8 statements, 3 that lock for longer than 1s or fail, 1 not judged\n",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in\n%s", want, out.String())
@@ -129,7 +134,7 @@ func TestWritesTheReportForPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if document["findings"] != 2.0 || document["not_judged"] != 1.0 || document["limit_seconds"] != 1.0 {
+	if document["findings"] != 3.0 || document["not_judged"] != 1.0 || document["limit_seconds"] != 1.0 {
 		t.Errorf("counts in %s", out.String())
 	}
 

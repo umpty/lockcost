@@ -38,6 +38,11 @@ type Run struct {
 	Bytes      int64
 	// Held are the tables of which rows the statement kept locked, as the server told while it ran.
 	Held []sqltext.Name
+	// LockedUp says that the statement and a write of somebody else waited for each other.
+	LockedUp bool
+	// Lockup is how long the statement waited for a write of somebody else that waited for it, which the server ends after
+	// innodb_lock_wait_timeout. It is not in Took, because it does not grow with the table.
+	Lockup time.Duration
 	// Grown is how much larger the table is on disk.
 	Grown int64
 	// Refused is the error of the server when it did not take the statement.
@@ -73,14 +78,14 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 
 	holding := &rowLocks{stop: func() {}}
 	if len(watched) > 0 {
-		holding = l.holdsRows(ctx)
+		holding = l.holdsRows(ctx, watched)
 	}
 
 	copied, refused := l.carry(ctx, read)
 
 	ended := time.Now()
 
-	run.Held = holding.end()
+	run.Held, run.LockedUp = holding.end()
 
 	beats.end()
 
@@ -95,6 +100,7 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 
 	run.Took, run.Copied, run.Refused = ended.Sub(started), copied, refused
 	run.Stalls = beats.stalls(started, ended)
+	run.Lockup = l.lockup(ctx, &run)
 
 	operationsAfter, bytesAfter, err := l.disk(ctx)
 	if err != nil {
@@ -111,6 +117,27 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run.Rebuilt = rebuilt(before, after)
 
 	return run, nil
+}
+
+// lockup takes the wait that the server ended by its limit off the time of a statement that held rows of other tables.
+func (l *Lab) lockup(ctx context.Context, run *Run) time.Duration {
+	if !run.LockedUp {
+		return 0
+	}
+
+	var seconds int64
+	if err := l.pool.QueryRowContext(ctx, "SELECT @@innodb_lock_wait_timeout").Scan(&seconds); err != nil {
+		return 0
+	}
+
+	limit := time.Duration(seconds) * time.Second
+	if run.Took < limit {
+		return 0
+	}
+
+	run.Took -= limit
+
+	return limit
 }
 
 // rebuilt reports whether a table was written anew. Its number changes then, also when it gets another name in the same
@@ -290,18 +317,13 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 		return nil, nil, err
 	}
 
-	// A wait for a row that nothing can end while this session holds a table is given up soon. The wait goes on in the next try.
-	if err = each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
-		return nil, nil, errors.Join(err, session.Close())
-	}
-
 	act := reader(about.table)
 	if about.writes {
 		act, err = l.writer(ctx, session, about.table, others)
 	}
 
 	if err == nil {
-		_, err = act.act(ctx, session)
+		err = act.act(ctx, session)
 	}
 
 	if err != nil {
@@ -312,22 +334,10 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 }
 
 func (b *beats) pulse(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
-	var waiting time.Time
-
 	for ctx.Err() == nil {
 		about.from = time.Now()
-		gaveUp, err := act.act(context.WithoutCancel(ctx), session)
+		err := act.act(context.WithoutCancel(ctx), session)
 		about.to = time.Now()
-
-		// Waits that the server gave up one after the other are one wait.
-		if !waiting.IsZero() {
-			about.from = waiting
-		}
-
-		waiting = time.Time{}
-		if gaveUp {
-			waiting = about.from
-		}
 
 		b.lock.Lock()
 		b.slow = append(b.slow, *about)

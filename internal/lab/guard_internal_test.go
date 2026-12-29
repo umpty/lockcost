@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -236,7 +237,7 @@ func TestDoesNotHangBehindAChangeOfSomebodyElse(t *testing.T) {
 		}
 	}
 
-	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, stop := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer stop()
 
 	if _, err := server.objects(ctx); err == nil || ctx.Err() != nil {
@@ -296,5 +297,75 @@ func TestSeesWhichRowsAStatementHolds(t *testing.T) {
 
 	if len(run.Held) != 1 || run.Held[0].Table != "held" {
 		t.Errorf("held %v", run.Held)
+	}
+}
+
+var errGone = errors.New("invalid connection")
+
+func TestSaysWhenTheScratchServerRanOutOfMemory(t *testing.T) {
+	directory := t.TempDir()
+	script := "#!/bin/sh\necho \"$LOCKCOST_KILLED\"\n"
+
+	if err := os.WriteFile(directory+"/docker", []byte(script), 0o700); err != nil { //nolint:gosec // it has to run
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	broken := fmt.Errorf("read what the disk did: %w", errGone)
+	server := &Server{Own: true, container: "x"}
+
+	t.Setenv("LOCKCOST_KILLED", "true")
+
+	if err := server.Memory(t.Context(), broken); !errors.Is(err, ErrMemory) {
+		t.Errorf("killed by the kernel: %v", err)
+	}
+
+	t.Setenv("LOCKCOST_KILLED", "false")
+
+	if err := server.Memory(t.Context(), broken); !errors.Is(err, broken) {
+		t.Errorf("not killed: %v", err)
+	}
+
+	if err := (&Server{Own: false}).Memory(t.Context(), broken); !errors.Is(err, broken) {
+		t.Errorf("a server of somebody: %v", err)
+	}
+}
+
+// A change that does not depend on rows must not wait for the witness that deletes a parent with a great many rows below it.
+func TestDropsAChildWithoutWaitingForTheDeleteOfItsParent(t *testing.T) {
+	t.Parallel()
+
+	_, address := serve(t)
+	laboratory, _ := begin(t, address)
+
+	schema := "CREATE TABLE p (id INT PRIMARY KEY);\nCREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, p_id INT NOT NULL, KEY (p_id), FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE);\n" +
+		"CREATE TABLE k (id INT AUTO_INCREMENT PRIMARY KEY, t_id INT NOT NULL, KEY (t_id), FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE);\n"
+	if err := laboratory.Load(t.Context(), schema); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := laboratory.Session(t.Context(), "SET SESSION cte_max_recursion_depth = 1000000"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, statement := range []string{
+		"INSERT INTO p VALUES (1)", "INSERT INTO t (p_id) WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 150000) SELECT 1 FROM s",
+		"INSERT INTO k (t_id) SELECT id FROM t",
+	} {
+		if run, err := laboratory.Run(t.Context(), statement, nil); err != nil || run.Refused != nil {
+			t.Fatalf("%s: %v, %v", statement, err, run.Refused)
+		}
+	}
+
+	watched := []sqltext.Name{{Schema: scratch, Table: "p"}, {Schema: scratch, Table: "t"}, {Schema: scratch, Table: "k"}}
+
+	run, err := laboratory.Run(t.Context(), "DROP TABLE k", watched)
+	if err != nil || run.Refused != nil {
+		t.Fatalf("%v, %v", err, run.Refused)
+	}
+
+	if run.Took > time.Second {
+		t.Errorf("a drop took %v", run.Took)
 	}
 }

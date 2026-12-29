@@ -580,3 +580,31 @@ func TestEndsWithTheTerminal(t *testing.T) {
 		t.Errorf("%d databases are left", left)
 	}
 }
+
+func TestPutsBackTheWatchingOfLocksAfterAKill(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, "mariadb:11.8.10", "--performance-schema=ON")
+	migration := save(t, t.TempDir(), "migration.sql", "DROP TABLE t;\n")
+	instrument := "SELECT COUNT(*) FROM performance_schema.setup_instruments WHERE name = 'wait/lock/metadata/sql/mdl' AND enabled = 'YES'"
+
+	if made.count(t, instrument) != 0 {
+		t.Skip("this server watches the locks already")
+	}
+
+	made.slowly(t, func(command *exec.Cmd) { check(t, command.Process.Kill()) })
+
+	if made.count(t, instrument) != 1 {
+		t.Fatal("the run that was killed did not switch the watching on")
+	}
+
+	_, problems, code := program(t, []string{password}, checks, serverOption, "mysql://root@"+made.address, migration)
+	if code != 3 || !strings.Contains(problems, "The instrument of metadata locks in performance_schema was switched on by that run, and is NO again") {
+		t.Errorf("exit %d: %s", code, problems)
+	}
+
+	if made.count(t, instrument) != 0 {
+		t.Error("the watching of locks is still on")
+	}
+}

@@ -51,6 +51,21 @@ func TestFollowsWhatReachesANewTable(t *testing.T) {
 	})
 }
 
+// A procedure or an event that is in the migration can write to a new table at any time, so the table is in use.
+func TestFollowsWhatRoutinesAndEventsReach(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	const fresh = "CREATE TABLE audit (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(40));\nINSERT INTO audit (note) SELECT code FROM orders;\n"
+
+	made := produce(t, mysqlImage)
+	made.expect(t, known(mysqlVersion, mysqlBuild), []expected{
+		{fresh + "ALTER TABLE audit MODIFY note VARCHAR(90)", free, "", ""},
+		{fresh + "CREATE PROCEDURE note_it() INSERT INTO audit (note) VALUES ('x');\nALTER TABLE audit MODIFY note VARCHAR(90)", waits, "audit", ""},
+		{fresh + "CREATE EVENT nightly ON SCHEDULE EVERY 1 DAY DO INSERT INTO audit (note) VALUES ('x');\nALTER TABLE audit MODIFY note VARCHAR(90)", unjudged, "", "line 3 is also about audit"},
+	})
+}
+
 func TestJudgesNothingBehindWhatItDidNotRun(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
@@ -297,7 +312,8 @@ func afterARestart(t *testing.T, made *production, laboratory *lab.Lab) {
 	}
 }
 
-// A delete of a parent that a copy of its child is about to finish holds up the copy, while the copy holds up the delete.
+// A write to a parent that a copy of its child holds rows of waits for the copy, and the copy at its end waits for that write:
+// the server ends it by its limit of 50 s. The answer says so.
 func TestLeavesNoLockUpNextToTheDeleteOfAParent(t *testing.T) {
 	t.Parallel()
 	needsDocker(t)
@@ -319,7 +335,11 @@ func TestLeavesNoLockUpNextToTheDeleteOfAParent(t *testing.T) {
 	var document answers
 	check(t, json.Unmarshal([]byte(out), &document))
 
-	if len(document.Statements) != 1 || document.Statements[0].Verdict != waits || !slices.Equal(slices.Sorted(slices.Values(document.Statements[0].Stopped)), []string{"p", "t"}) {
+	told := len(document.Statements) == 1 && slices.ContainsFunc(document.Statements[0].Notes, func(n noted) bool {
+		return strings.HasPrefix(n.Text, "reads may wait too: this change and edits of p can hold each other up for as long as innodb_lock_wait_timeout, 50 s")
+	})
+	if len(document.Statements) != 1 || document.Statements[0].Verdict != "reads and writes wait" || !told ||
+		!slices.Equal(slices.Sorted(slices.Values(document.Statements[0].Stopped)), []string{"p", "t"}) {
 		t.Errorf("%+v", document.Statements)
 	}
 }

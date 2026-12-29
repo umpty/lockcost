@@ -58,6 +58,8 @@ type Note struct {
 
 // Answer is all that was found out about one statement.
 type Answer struct {
+	// Lockup is how long the change and edits of a parent can hold each other up, at most.
+	Lockup    time.Duration
 	Statement sqltext.Statement
 	Verdict   Verdict
 	// Stopped are the tables that others cannot use while the statement works.
