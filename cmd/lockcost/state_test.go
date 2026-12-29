@@ -202,7 +202,7 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 	made.expectTogether(t, facts, []expected{
 		{
 			"CREATE TABLE full LIKE archive;\nINSERT INTO full SELECT * FROM archive;\nALTER TABLE full ADD FOREIGN KEY (customer_id) REFERENCES orders (id)",
-			waits, "orders", "",
+			waits, "customers orders settings", "",
 		},
 		{"CREATE TABLE bare LIKE archive;\nALTER TABLE bare ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION late WITH TABLE arch", unjudged, "", ""},
@@ -511,7 +511,7 @@ func TestRefusesAServerThatOthersNeed(t *testing.T) {
 		check(t, err)
 	}
 
-	refused("limited", "at least one that this user may not see")
+	refused("limited", "this account cannot do or see all that is needed")
 	refused("root", "a scratch server has to be empty: secret")
 
 	// What it lacks is told before anything else, but a server that others follow is refused first.
