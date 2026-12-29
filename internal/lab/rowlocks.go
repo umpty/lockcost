@@ -9,7 +9,12 @@ import (
 	"github.com/umpty/lockcost/internal/sqltext"
 )
 
-const lockSampleEvery = 150 * time.Millisecond
+const (
+	// A short statement is over before a slow look is, so the first looks come quickly.
+	quickLooks = 20
+	quickEvery = 10 * time.Millisecond
+	slowEvery  = 200 * time.Millisecond
+)
 
 // rowLocks watches which tables the statement holds rows of while it runs, other than by waiting. A copy of a table with
 // a key keeps rows of the parent locked, on some versions and not on others, and the server can tell which.
@@ -30,11 +35,16 @@ func (l *Lab) holdsRows(ctx context.Context) *rowLocks {
 	ctx, watching.stop = context.WithCancel(ctx)
 
 	watching.group.Go(func() {
-		for {
+		for looked := 0; ; looked++ {
+			wait := slowEvery
+			if looked < quickLooks {
+				wait = quickEvery
+			}
+
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(lockSampleEvery):
+			case <-time.After(wait):
 			}
 
 			names, err := l.names(ctx, `SELECT DISTINCT locks.object_schema, locks.object_name FROM performance_schema.data_locks locks

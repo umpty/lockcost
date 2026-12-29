@@ -868,7 +868,10 @@ func (p *production) show(t *testing.T, statement string, done chan struct{}) {
 	}
 }
 
-func isGivenUp(err error) bool { return err != nil && strings.Contains(err.Error(), "1205") }
+// isGivenUp tells a wait that the server stopped, or a deadlock that it ended, and that the witness tries again after.
+func isGivenUp(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "1205") || strings.Contains(err.Error(), "1213"))
+}
 
 func drain(ctx context.Context, session *sql.Conn, query string) error {
 	rows, err := session.QueryContext(ctx, query)
