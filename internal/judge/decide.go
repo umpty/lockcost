@@ -150,6 +150,23 @@ func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight,
 	answer.Verdict, answer.Stopped = verdict, used
 	if verdict == WritesWait || verdict == AllWait {
 		j.together(answer, about)
+		j.rowsHeld(answer, about, seen.last())
+	}
+
+	if !said.known && seen.last().Took < tellable && verdict == AllWait {
+		answer.Notes = append(answer.Notes, Note{
+			Code: "unmeasured-reads", Text: "reads may wait too: this server cannot say how it does it, and the run here was too short to see",
+		})
+	}
+}
+
+// rowsHeld adds the tables in use of which the server said that the statement kept rows locked, such as the parent of a table
+// that is copied. Whoever changes those rows waits.
+func (j *Judge) rowsHeld(answer *Answer, about *subject, last *lab.Run) {
+	for _, other := range about.all() {
+		if j.isLive(other) && slices.Contains(last.Held, j.lab.Same(other)) {
+			answer.Stopped = add(answer.Stopped, other.Table)
+		}
 	}
 }
 

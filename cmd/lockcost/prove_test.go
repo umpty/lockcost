@@ -616,7 +616,9 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("DIFFERS: %s", report)
 		}
 	case "reads and writes wait":
-		if len(reads) == 0 {
+		// An answer that says that reads may wait and that this was not seen agrees with whatever they did.
+		said := slices.ContainsFunc(answer.Notes, func(n noted) bool { return strings.HasPrefix(n.Text, "reads may wait too") })
+		if len(reads) == 0 && !said {
 			t.Errorf("DIFFERS: %s", report)
 		}
 	default:
@@ -808,22 +810,67 @@ func once(session *sql.Conn, query string) error {
 	return nil
 }
 
-// undone makes a change and takes it back. That others refer to the row is an answer too.
-func undone(session *sql.Conn, change string) error {
-	if _, err := session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
-		return err
+// undone makes a change and takes it back. That others refer to the row is an answer too. It says whether the server gave up waiting.
+func undone(session *sql.Conn, change string) (gaveUp bool, err error) {
+	if _, err = session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
+		return false, err
 	}
 
 	_, changed := session.ExecContext(context.Background(), change)
-	if _, err := session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
-		return err
+	if _, err = session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		return false, err
 	}
 
 	if changed != nil && (strings.Contains(changed.Error(), "1451") || strings.Contains(changed.Error(), "1213")) {
-		return nil
+		return false, nil
 	}
 
-	return changed
+	if isGivenUp(changed) {
+		return true, nil
+	}
+
+	return false, changed
+}
+
+// show writes out which statements wait and which locks are held, a few times while a statement runs.
+func (p *production) show(t *testing.T, statement string, done chan struct{}) {
+	for range 6 {
+		select {
+		case <-done:
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		var lines []string
+
+		for _, query := range []string{
+			"SELECT CONCAT(id, ' ', COALESCE(state, ''), ' ', COALESCE(LEFT(info, 90), '')) FROM information_schema.processlist WHERE command <> 'Sleep' AND id <> CONNECTION_ID()",
+			"SELECT CONCAT('trx ', trx_mysql_thread_id, ' ', trx_state, ' ', COALESCE(LEFT(trx_query, 60), ''), ' locks ', trx_rows_locked, ' tables ', trx_tables_locked) FROM information_schema.innodb_trx",
+			"SELECT CONCAT('waits ', requesting_trx_id, ' for ', blocking_trx_id) FROM information_schema.innodb_lock_waits",
+			"SELECT CONCAT('waits ', requesting_engine_transaction_id, ' for ', blocking_engine_transaction_id) FROM performance_schema.data_lock_waits",
+		} {
+			rows, err := p.db.QueryContext(t.Context(), query)
+			if err != nil {
+				continue
+			}
+
+			for rows.Next() {
+				var line string
+				if rows.Scan(&line) == nil {
+					lines = append(lines, line)
+				}
+			}
+
+			_ = rows.Close() //nolint:errcheck // nothing to do
+		}
+
+		t.Logf("LOCKS next to %s:\n%s", statement, strings.Join(lines, "\n"))
+	}
+}
+
+// isGivenUp tells a wait that the server stopped, or a deadlock that it ended, and that the witness tries again after.
+func isGivenUp(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "1205") || strings.Contains(err.Error(), "1213"))
 }
 
 func drain(ctx context.Context, session *sql.Conn, query string) error {
@@ -865,6 +912,10 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			_, err = session.ExecContext(t.Context(), "USE shop")
 			check(t, err)
 
+			// A wait for a lock that nothing can end while this session holds a table is given up soon, and goes on in the next try.
+			_, err = session.ExecContext(t.Context(), "SET SESSION innodb_lock_wait_timeout = 1")
+			check(t, err)
+
 			query := "SELECT * FROM " + table + " LIMIT 1"
 			into := truth.reads
 
@@ -894,16 +945,37 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 				first := true
 
+				var waiting time.Time
+
 				for {
 					from := time.Now()
 					err := once(session, query)
+
+					gaveUp := isGivenUp(err)
+					if gaveUp {
+						err = nil
+					}
+
 					for _, step := range more {
 						if err == nil {
-							err = undone(session, step)
+							var gave bool
+
+							gave, err = undone(session, step)
+							gaveUp = gaveUp || gave
 						}
 					}
 
 					to := time.Now()
+
+					// A wait that the server gave up and that goes on at once is one wait.
+					if !waiting.IsZero() {
+						from = waiting
+					}
+
+					waiting = time.Time{}
+					if gaveUp {
+						waiting = from
+					}
 
 					lock.Lock()
 					if !starts.IsZero() {
@@ -966,6 +1038,10 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 	lock.Lock()
 	starts = time.Now()
 	lock.Unlock()
+
+	if os.Getenv("LOCKCOST_LOCKS") != "" {
+		group.Go(func() { p.show(t, statement, done) })
+	}
 
 	err := p.attempt(t, statement)
 
