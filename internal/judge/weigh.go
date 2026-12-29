@@ -455,8 +455,8 @@ func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int
 		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if err = refusal(&made.run); err != nil {
-		return nil, err
+	if failed := refusal(&made.run); failed != nil {
+		return nil, failed
 	}
 
 	after, err := j.lab.Size(ctx, size.table)
