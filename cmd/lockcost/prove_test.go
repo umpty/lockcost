@@ -616,6 +616,10 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		report += ", because " + answer.Why
 	}
 
+	if answer.Unmeasured != "" {
+		report += ", not measured " + answer.Unmeasured
+	}
+
 	t.Log(report)
 
 	// Nothing can be seen to stand still in so short a time. An answer that says that it is short agrees with that.

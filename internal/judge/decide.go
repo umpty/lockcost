@@ -169,8 +169,8 @@ func (j *Judge) settled(answer *Answer, about *subject, said *word, seen *sight,
 
 	answer.Verdict, answer.Stopped = verdict, used
 	if verdict == WritesWait || verdict == AllWait {
-		j.together(answer, about)
 		j.rowsHeld(answer, about, seen.last())
+		j.together(answer, about)
 	}
 
 	if !said.known && seen.last().Took < tellable && verdict == AllWait {
