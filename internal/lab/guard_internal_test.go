@@ -303,6 +303,10 @@ func TestSeesWhichRowsAStatementHolds(t *testing.T) {
 var errGone = errors.New("invalid connection")
 
 func TestSaysWhenTheScratchServerRanOutOfMemory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for docker is a shell script")
+	}
+
 	directory := t.TempDir()
 	script := "#!/bin/sh\necho \"$LOCKCOST_KILLED\"\n"
 

@@ -307,3 +307,18 @@ func TestSaysNothingOfALockupThatWasNotSeen(t *testing.T) {
 		t.Errorf("%s on %q, %v, %+v", answer.Verdict, answer.Stopped, answer.Lockup, answer.Notes)
 	}
 }
+
+func TestAnswersForAChangeThatTheServerEndedInADeadlock(t *testing.T) {
+	t.Parallel()
+
+	about := &subject{targets: []sqltext.Name{{Table: orders}}, added: []sqltext.Name{{Table: relative}}}
+	answer := &Answer{Statement: one(t, addColumn)}
+	judging(nil).deadlocked(answer, about)
+
+	told := slices.ContainsFunc(answer.Notes, func(n Note) bool {
+		return n.Code == "deadlock" && strings.HasPrefix(n.Text, "reads may wait too: in the scratch server this change was the one that the server ended in a deadlock")
+	})
+	if answer.Verdict != WritesWait || !slices.Equal(answer.Stopped, []string{orders, relative}) || !told || !strings.Contains(answer.Unmeasured, "deadlock") {
+		t.Errorf("%s on %q, %q, %+v", answer.Verdict, answer.Stopped, answer.Unmeasured, answer.Notes)
+	}
+}

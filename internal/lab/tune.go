@@ -147,3 +147,12 @@ func (i *index) under(renamed map[string]string) string {
 
 	return columns
 }
+
+// Deadlocked reports whether the server ended a statement because it and another session waited for each other.
+func Deadlocked(err error) bool {
+	const deadlock = 1213
+
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && said.Number == deadlock
+}

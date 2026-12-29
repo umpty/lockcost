@@ -159,3 +159,11 @@ func TestSpreadsTheBytesOfARow(t *testing.T) {
 		t.Errorf("no known size: %v", got)
 	}
 }
+
+func TestTellsADeadlockFromAWaitThatEnded(t *testing.T) {
+	t.Parallel()
+
+	if !Deadlocked(&mysql.MySQLError{Number: 1213}) || Deadlocked(&mysql.MySQLError{Number: waitedLong}) || Deadlocked(nil) {
+		t.Error("a deadlock is not told from other errors")
+	}
+}

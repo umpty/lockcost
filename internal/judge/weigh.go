@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/umpty/lockcost/internal/lab"
@@ -146,6 +147,12 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 	}
 
 	seen, err := j.measure(ctx, about, &said)
+	if errors.Is(err, errDeadlock) {
+		j.deadlocked(answer, about)
+
+		return nil
+	}
+
 	if err != nil && !errors.Is(err, lab.ErrRows) && !errors.Is(err, errRefused) {
 		return err
 	}
@@ -214,7 +221,10 @@ func (j *Judge) known(tables []sqltext.Name) bool {
 	})
 }
 
-var errRefused = errors.New("the made-up rows were refused")
+var (
+	errRefused  = errors.New("the made-up rows were refused")
+	errDeadlock = errors.New("the server ended the change in a deadlock")
+)
 
 // sight is what was seen of a statement on tables with rows.
 type sight struct {
@@ -400,6 +410,10 @@ func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int
 		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
+	if lab.Deadlocked(made.run.Refused) {
+		return nil, fmt.Errorf("%w: %s", errDeadlock, lab.Said(made.run.Refused))
+	}
+
 	if made.run.Refused != nil {
 		return nil, fmt.Errorf("%w: %s", errRefused, lab.Said(made.run.Refused))
 	}
@@ -512,4 +526,22 @@ func stopped(run *lab.Run, use lab.Use, least time.Duration) []string {
 	}
 
 	return tables
+}
+
+// deadlocked answers for a change that the server ended as the one to give way next to the edits that were going on. It can
+// end like that in production, and what it would have held up is what the tables around it say.
+func (j *Judge) deadlocked(answer *Answer, about *subject) {
+	answer.Verdict, answer.Stopped = WritesWait, nil
+
+	for _, target := range slices.Concat(about.targets, about.added) {
+		answer.Stopped = add(answer.Stopped, target.Table)
+	}
+
+	j.together(answer, about)
+	answer.Unmeasured = "because the server ended the change in a deadlock with edits of " + strings.Join(answer.Stopped, " and ") + ", and no time was seen"
+	answer.Notes = append(answer.Notes, Note{
+		Code: "deadlock",
+		Text: "reads may wait too: in the scratch server this change was the one that the server ended in a deadlock with edits of " +
+			strings.Join(answer.Stopped, " and ") + ", and it can end like that in production. Run it when nobody edits them",
+	})
 }
