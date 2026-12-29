@@ -209,6 +209,7 @@ func (j *Judge) rowsHeld(answer *Answer, about *subject, last *lab.Run) {
 		Code: "lockup",
 		Text: "reads may wait too: this change and edits of " + strings.Join(parents, " and ") + " can hold each other up for as long as innodb_lock_wait_timeout, " +
 			strconv.Itoa(wait) + " s (" + source + "), and then reads of " + answer.Statement.Read().Targets[0].Table + " stand still as well. " +
+			"After that time one of the two fails with error 1205: this change, or the edit. " +
 			"Run it when nobody edits " + strings.Join(parents, " and ") + ", or lower innodb_lock_wait_timeout in the sessions that do",
 	})
 }
@@ -378,6 +379,11 @@ func (s *sight) fastest(size *sizing) float64 {
 	for i := range s.runs {
 		scale, _ := size.scale(s.rows[i], s.bytes[i])
 		low = min(low, s.runs[i].Took.Seconds()*scale)
+	}
+
+	if s.quiet != nil {
+		scale, _ := size.scale(s.quiet.rows, s.quiet.bytes)
+		low = min(low, s.quiet.run.Took.Seconds()*scale)
 	}
 
 	return low

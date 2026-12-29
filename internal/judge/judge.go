@@ -33,6 +33,8 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 		return answer, err
 	}
 
+	j.lab.Forget()
+
 	err := j.draw(ctx)
 	if err == nil {
 		err = j.answer(ctx, &answer)

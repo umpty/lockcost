@@ -148,6 +148,13 @@ func (i *index) under(renamed map[string]string) string {
 	return columns
 }
 
+// GaveUp reports whether the server ended a statement because it had waited for a lock for as long as it may.
+func GaveUp(err error) bool {
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && said.Number == waitedLong
+}
+
 // Deadlocked reports whether the server ended a statement because it and another session waited for each other.
 func Deadlocked(err error) bool {
 	const deadlock = 1213

@@ -235,6 +235,8 @@ type sight struct {
 	operations int64
 	moved      int64
 	grown      int64
+	// quiet is a run that nobody else was in the way of.
+	quiet *trial
 }
 
 func (s *sight) last() *lab.Run {
@@ -268,14 +270,14 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 	size := j.size(about)
 
 	for _, rows := range size.rows {
-		once, err := j.once(ctx, about, size, rows)
+		once, err := j.once(ctx, about, size, rows, watched(about))
 		if err != nil {
 			return seen, err
 		}
 
 		// Another program on the same machine can stop everything for a moment. A lock does it each time.
 		if len(stopped(&once.run, lab.Writing, said.least(lab.Writing))) > 0 && !said.locks() {
-			again, err := j.once(ctx, about, size, rows)
+			again, err := j.once(ctx, about, size, rows, watched(about))
 			if err != nil {
 				return seen, err
 			}
@@ -292,7 +294,34 @@ func (j *Judge) measure(ctx context.Context, about *subject, said *word) (*sight
 		}
 	}
 
-	return seen, j.confirm(ctx, about, size, seen)
+	return seen, j.again(ctx, about, size, seen)
+}
+
+// again repeats what needs a second look after the runs in both sizes.
+func (j *Judge) again(ctx context.Context, about *subject, size *sizing, seen *sight) error {
+	if err := j.confirm(ctx, about, size, seen); err != nil {
+		return err
+	}
+
+	return j.alonely(ctx, about, size, seen)
+}
+
+// alonely runs the change once more with nobody next to it, when foreign keys tie other tables to it. There the sessions of
+// lockcost that edit those tables hold the change up for longer than it works, and that would be carried over to production
+// as the time that it takes at least.
+func (j *Judge) alonely(ctx context.Context, about *subject, size *sizing, seen *sight) error {
+	if len(about.around) == 0 || len(seen.runs) == 0 {
+		return nil
+	}
+
+	quiet, err := j.once(ctx, about, size, size.rows[len(size.rows)-1], nil)
+	if errors.Is(err, errRefused) || errors.Is(err, errDeadlock) || errors.Is(err, lab.ErrRows) {
+		return nil
+	}
+
+	seen.quiet = quiet
+
+	return err
 }
 
 // confirm repeats a short run that took longer on more rows. Growth is there each time, and a hiccup is not.
@@ -307,7 +336,7 @@ func (j *Judge) confirm(ctx context.Context, about *subject, size *sizing, seen 
 			return nil
 		}
 
-		again, err := j.once(ctx, about, size, size.rows[len(size.rows)-1])
+		again, err := j.once(ctx, about, size, size.rows[len(size.rows)-1], watched(about))
 		if err != nil {
 			return err
 		}
@@ -353,7 +382,7 @@ func (j *Judge) restart(ctx context.Context, about *subject, size *sizing, seen 
 		return nil
 	}
 
-	first, err := j.once(ctx, about, size, size.rows[0])
+	first, err := j.once(ctx, about, size, size.rows[0], watched(about))
 	if err != nil {
 		return err
 	}
@@ -374,8 +403,24 @@ func (s *sight) add(once *trial) {
 	s.operations, s.moved, s.grown = once.run.Operations, once.run.Bytes, once.run.Grown
 }
 
+// refusal says why a run did not work, when that leaves nothing to learn from it.
+func refusal(run *lab.Run) error {
+	// A change that gave up on a row that an edit holds, which waits for the change, was seen to do what the answer says.
+	if run.Refused == nil || lab.GaveUp(run.Refused) && run.LockedUp {
+		run.Refused = nil
+
+		return nil
+	}
+
+	if lab.Deadlocked(run.Refused) {
+		return fmt.Errorf("%w: %s", errDeadlock, lab.Said(run.Refused))
+	}
+
+	return fmt.Errorf("%w: %s", errRefused, lab.Said(run.Refused))
+}
+
 // once fills the tables anew and runs the statement on them.
-func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int64) (*trial, error) {
+func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int64, beside []sqltext.Name) (*trial, error) {
 	made := &trial{}
 
 	err := j.lab.Buffer(ctx, wideBuffer)
@@ -406,16 +451,12 @@ func (j *Judge) once(ctx context.Context, about *subject, size *sizing, rows int
 		}
 	}
 
-	if made.run, err = j.lab.Run(ctx, about.text, watched(about)); err != nil {
+	if made.run, err = j.lab.Run(ctx, about.text, beside); err != nil {
 		return nil, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	if lab.Deadlocked(made.run.Refused) {
-		return nil, fmt.Errorf("%w: %s", errDeadlock, lab.Said(made.run.Refused))
-	}
-
-	if made.run.Refused != nil {
-		return nil, fmt.Errorf("%w: %s", errRefused, lab.Said(made.run.Refused))
+	if err = refusal(&made.run); err != nil {
+		return nil, err
 	}
 
 	after, err := j.lab.Size(ctx, size.table)

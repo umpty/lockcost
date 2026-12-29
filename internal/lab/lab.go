@@ -41,6 +41,8 @@ type Lab struct {
 	// Schema is the database that names without one are in.
 	Schema string
 	hidden map[sqltext.Name]Hidden
+	// lockups are the statements that were seen to wait for an edit that waits for them, with the tables whose rows they held.
+	lockups map[string][]sqltext.Name
 	// asked is when InnoDB was last asked who waits for whom.
 	asked time.Time
 	// numbered is how many rows the table of numbers has.
@@ -53,7 +55,7 @@ type Lab struct {
 
 // Prepare makes a database on the server and opens the session that migrates.
 func Prepare(ctx context.Context, server *Server, schema string, hidden map[sqltext.Name]Hidden) (*Lab, error) {
-	lab := &Lab{Server: server, Schema: schema, hidden: hidden}
+	lab := &Lab{Server: server, Schema: schema, hidden: hidden, lockups: map[string][]sqltext.Name{}}
 
 	if err := server.create(ctx, schema); err != nil {
 		return nil, err
@@ -312,3 +314,6 @@ func (l *Lab) names(ctx context.Context, query string, arguments ...any) ([]sqlt
 
 	return names, nil
 }
+
+// Forget drops what was seen of earlier statements, which the tables are no longer the same for.
+func (l *Lab) Forget() { clear(l.lockups) }

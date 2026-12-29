@@ -373,3 +373,40 @@ func TestDropsAChildWithoutWaitingForTheDeleteOfItsParent(t *testing.T) {
 		t.Errorf("a drop took %v", run.Took)
 	}
 }
+
+// A table that others refer to gets a session that changes a row of it and leaves the key alone, next to the one that deletes.
+func TestEditsARowThatOthersReferTo(t *testing.T) {
+	t.Parallel()
+
+	_, address := serve(t)
+	laboratory, _ := begin(t, address)
+
+	if err := laboratory.Load(t.Context(), "CREATE TABLE p (id INT PRIMARY KEY, name INT);\nCREATE TABLE t (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES p (id));\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	parent, child := sqltext.Name{Schema: scratch, Table: "p"}, sqltext.Name{Schema: scratch, Table: "t"}
+
+	for _, statement := range []string{"INSERT INTO p VALUES (1, 1)", "INSERT INTO t VALUES (1)"} {
+		if run, err := laboratory.Run(t.Context(), statement, nil); err != nil || run.Refused != nil {
+			t.Fatalf("%s: %v, %v", statement, err, run.Refused)
+		}
+	}
+
+	session, err := laboratory.session(t.Context(), scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // nothing more to do
+
+	act, err := laboratory.writer(t.Context(), session, parent, []sqltext.Name{parent, child})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "UPDATE `lockcost_scratch`.`p` SET `id` = `id`, `name` = `name` WHERE `id` = ?"
+	if len(act.edits) != 1 || act.edits[0].query != want {
+		t.Errorf("edits %+v", act.edits)
+	}
+}

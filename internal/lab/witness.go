@@ -25,11 +25,16 @@ type witness struct {
 	steps []string
 	// removes are rows that others refer to. They are deleted and put back, because only then a server looks for those others.
 	removes []removal
+	// edits change rows that others refer to and leave their keys alone. That has a session of its own, because a change of
+	// the other table can keep it waiting for as long as the server lets it, while the server keeps that table open for it.
+	edits []removal
 }
 
 type removal struct {
 	query string
-	value any
+	// column is the one that others refer to, quoted.
+	column string
+	value  any
 }
 
 // reader reads a row.
@@ -54,8 +59,18 @@ func (l *Lab) writer(ctx context.Context, session *sql.Conn, table sqltext.Name,
 	}
 
 	made.removes, err = l.removals(ctx, table, others)
+	if err != nil {
+		return nil, err
+	}
 
-	return made, err
+	if at := slices.IndexFunc(changes, func(change string) bool { return strings.HasPrefix(change, "UPDATE ") }); at >= 0 {
+		for _, row := range made.removes {
+			query := strings.Replace(changes[at], " WHERE 1 = 0", " WHERE "+row.column+" = ?", 1)
+			made.edits = append(made.edits, removal{query: query, value: row.value})
+		}
+	}
+
+	return made, nil
 }
 
 // changes are writes of all kinds that find no row. The server locks every table that they could reach anyway.
@@ -104,7 +119,7 @@ func (l *Lab) removals(ctx context.Context, table sqltext.Name, others []sqltext
 			continue
 		}
 
-		made := removal{query: "DELETE FROM " + table.String() + " WHERE " + sqltext.Quote(parent) + " = ?"}
+		made := removal{query: "DELETE FROM " + table.String() + " WHERE " + sqltext.Quote(parent) + " = ?", column: sqltext.Quote(parent)}
 
 		var times int64
 

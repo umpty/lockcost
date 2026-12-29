@@ -349,6 +349,20 @@ func (p *production) every(t *testing.T, table string) []string {
 	}
 }
 
+// editing returns a change that leaves every value as it is, of the row that parent deletes, or nothing.
+func (p *production) editing(t *testing.T, table string) string {
+	t.Helper()
+
+	gone := p.parent(t, table)
+	if gone == "" {
+		return ""
+	}
+
+	_, row, _ := strings.Cut(gone, " WHERE ")
+
+	return strings.Replace(p.every(t, table)[1], " WHERE 1 = 0", " WHERE "+row, 1)
+}
+
 // parent returns the deletion of a row that a row of another table refers to, or nothing.
 func (p *production) parent(t *testing.T, table string) string {
 	t.Helper()
@@ -502,6 +516,8 @@ type seen struct {
 	// together. The machine did it, and not a lock.
 	hiccup time.Duration
 	slow   time.Duration
+	// failed is why the statement itself did not work.
+	failed error
 }
 
 // compare runs the statement in production while others use the tables, and holds the answer against it.
@@ -571,6 +587,14 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	p.rest(t)
 
 	truth := p.watch(t, statement, tables, free)
+	// A change may fail only where the answer says so, and then only with that error.
+	mayFail := slices.ContainsFunc(answer.Notes, func(n noted) bool {
+		return strings.Contains(n.Text, "one of the two fails with error 1205: this change, or the edit")
+	})
+	if truth.failed != nil && (!mayFail || !strings.Contains(truth.failed.Error(), "Error 1205")) {
+		t.Errorf("%s: %v", statement, truth.failed)
+	}
+
 	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
 	least := visible + truth.hiccup
 	if answer.Algo == "INSTANT" {
@@ -654,7 +678,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
-	if answer.Seconds == nil {
+	if answer.Seconds == nil || truth.failed != nil {
 		return
 	}
 
@@ -799,6 +823,7 @@ func (p *production) sees(t *testing.T) {
 
 	table := "t" + strconv.Itoa(number)
 	truth := p.watch(t, "ALTER TABLE "+table+" MODIFY total DECIMAL(12,3) NOT NULL, ALGORITHM=COPY, LOCK=SHARED", []string{table}, nil)
+	check(t, truth.failed)
 	visible = min(visible, truth.took/2)
 
 	if waited := truth.writes[table]; waited <= visible+truth.hiccup {
@@ -1003,6 +1028,52 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 		}
 	}
 
+	// Beside the others a session edits a parent and leaves its key alone, as a program does.
+	for _, table := range tables {
+		edit := p.editing(t, table)
+		if edit == "" || changesRows(statement) {
+			continue
+		}
+
+		session, err := p.db.Conn(t.Context())
+		check(t, err)
+
+		_, err = session.ExecContext(t.Context(), "USE shop")
+		check(t, err)
+
+		ready.Add(1)
+		group.Go(func() {
+			defer session.Close()
+
+			for first := true; ; first = false {
+				from := time.Now()
+				// The server gives the wait up after its limit, and a table or a column can be gone.
+				_ = undone(session, edit) //nolint:errcheck // only how long it takes matters
+				to := time.Now()
+
+				lock.Lock()
+				if !starts.IsZero() {
+					if from.Before(starts) {
+						from = starts
+					}
+
+					truth.writes[table] = max(truth.writes[table], to.Sub(from))
+				}
+				lock.Unlock()
+
+				if first {
+					ready.Done()
+				}
+
+				select {
+				case <-done:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+
 	ready.Add(1)
 	group.Go(func() {
 		p.control(t, done, ready.Done, func(from, to time.Time) {
@@ -1042,9 +1113,7 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 	close(done)
 	group.Wait()
 
-	if err != nil {
-		t.Errorf("%s: %v", statement, err)
-	}
+	truth.failed = err
 
 	return truth
 }

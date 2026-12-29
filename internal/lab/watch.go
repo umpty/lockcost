@@ -61,7 +61,9 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 		return Run{}, err
 	}
 
-	beats, err := l.listen(ctx, watched)
+	// Once is enough to see that an edit of a parent and the statement wait for each other, and each time costs as long as the
+	// server lets the edit wait. Later runs leave edits and deletes of those parents out.
+	beats, err := l.listen(ctx, watched, l.lockups[statement])
 	if err != nil {
 		return Run{}, err
 	}
@@ -101,6 +103,7 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run.Took, run.Copied, run.Refused = ended.Sub(started), copied, refused
 	run.Stalls = beats.stalls(started, ended)
 	run.Lockup = l.lockup(ctx, &run)
+	l.remember(statement, &run)
 
 	operationsAfter, bytesAfter, err := l.disk(ctx)
 	if err != nil {
@@ -117,6 +120,15 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run.Rebuilt = rebuilt(before, after)
 
 	return run, nil
+}
+
+// remember keeps what was seen of a lockup for the later runs of a statement, which no longer set the stage for it.
+func (l *Lab) remember(statement string, run *Run) {
+	if run.LockedUp {
+		l.lockups[statement] = run.Held
+	} else if held, known := l.lockups[statement]; known {
+		run.LockedUp, run.Held = true, held
+	}
 }
 
 // lockup takes the wait that the server ended by its limit off the time of a statement that held rows of other tables.
@@ -284,7 +296,7 @@ func (b *beats) end() {
 }
 
 // listen starts a reader and a writer for each table and returns when each got through once.
-func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error) {
+func (l *Lab) listen(ctx context.Context, tables, spare []sqltext.Name) (*beats, error) {
 	ctx, stop := context.WithCancel(ctx)
 	heard := &beats{stop: stop}
 
@@ -299,15 +311,46 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 				return nil, fmt.Errorf("watch %s: %w", table, err)
 			}
 
-			heard.group.Go(func() {
-				defer session.Close() //nolint:errcheck // the session has nothing left to lose
+			if slices.Contains(spare, l.Same(table)) {
+				act.removes, act.edits = nil, nil
+			}
 
-				heard.pulse(ctx, session, act, about)
-			})
+			heard.start(ctx, session, act, about)
+
+			if len(act.edits) > 0 {
+				if err := l.editing(ctx, heard, about, act.edits); err != nil {
+					heard.end()
+
+					return nil, fmt.Errorf("watch %s: %w", table, err)
+				}
+			}
 		}
 	}
 
 	return heard, nil
+}
+
+// start keeps a witness at work until the statement is done.
+func (b *beats) start(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
+	mine := *about
+
+	b.group.Go(func() {
+		defer session.Close() //nolint:errcheck // the session has nothing left to lose
+
+		b.pulse(ctx, session, act, &mine)
+	})
+}
+
+// editing adds the session that edits rows of a table that others refer to.
+func (l *Lab) editing(ctx context.Context, heard *beats, about *beat, edits []removal) error {
+	session, err := l.session(ctx, l.Schema)
+	if err != nil {
+		return err
+	}
+
+	heard.start(ctx, session, &witness{removes: edits}, about)
+
+	return nil
 }
 
 // prepared opens a session that did its work once.

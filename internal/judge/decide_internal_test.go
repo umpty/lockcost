@@ -283,10 +283,27 @@ func TestNamesTheTablesOfWhichRowsWereHeld(t *testing.T) {
 	}
 
 	told := slices.IndexFunc(answer.Notes, func(n Note) bool {
-		return strings.HasPrefix(n.Text, "reads may wait too: this change and edits of parent can hold each other up") && strings.Contains(n.Text, "50 s (the default, it was not asked)")
+		return strings.HasPrefix(n.Text, "reads may wait too: this change and edits of parent can hold each other up") && strings.Contains(n.Text, "50 s (the default, it was not asked)") && strings.Contains(n.Text, "one of the two fails with error 1205: this change, or the edit")
 	})
 	if answer.Verdict != AllWait || answer.Lockup != 50*time.Second || told < 0 {
 		t.Errorf("%s, %v, %+v", answer.Verdict, answer.Lockup, answer.Notes)
+	}
+}
+
+// The sessions that lockcost puts next to a change can hold it up for longer than it works.
+func TestTakesTheLowestTimeFromTheRunThatNothingHeldUp(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	seen := took(2000*ms, 8000*ms, 0, 0)
+	size := &sizing{}
+	size.real.Rows = 4000
+	held := seen.fastest(size)
+
+	seen.quiet = &trial{run: lab.Run{Took: 100 * ms}, rows: 4000, bytes: 4 << 20}
+	if got := seen.fastest(size); got > 0.11 || held < 4*got {
+		t.Errorf("%v s with a quiet run, %v s without", got, held)
 	}
 }
 
