@@ -29,7 +29,9 @@ const (
 	wideBuffer  = 256 << 20
 	leastBuffer = 8 << 20
 	mostTables  = 32
-	mostRows    = 2000000
+	// eight is MySQL 8.0, which locks the tables that foreign keys tie together by name.
+	eight    = 80000
+	mostRows = 2000000
 
 	// steady is the time that a run may take more on a table with four times the rows without counting as growth.
 	// No disk or memory gets 48 MB through in less, so what stays within it does not go through the table.
@@ -179,6 +181,7 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 
 	j.estimate(answer, about, seen)
 	j.note(answer, about)
+	j.mayFail(answer, about)
 
 	return nil
 }
@@ -223,7 +226,7 @@ func (j *Judge) known(tables []sqltext.Name) bool {
 
 var (
 	errRefused  = errors.New("the made-up rows were refused")
-	errDeadlock = errors.New("the server ended the change in a deadlock")
+	errDeadlock = errors.New("the server gave the change up because of others")
 )
 
 // sight is what was seen of a statement on tables with rows.
@@ -412,7 +415,7 @@ func refusal(run *lab.Run) error {
 		return nil
 	}
 
-	if lab.Deadlocked(run.Refused) {
+	if lab.GaveWay(run.Refused) {
 		return fmt.Errorf("%w: %s", errDeadlock, lab.Said(run.Refused))
 	}
 
@@ -579,10 +582,26 @@ func (j *Judge) deadlocked(answer *Answer, about *subject) {
 	}
 
 	j.together(answer, about)
-	answer.Unmeasured = "because the server ended the change in a deadlock with edits of " + strings.Join(answer.Stopped, " and ") + ", and no time was seen"
+	answer.Unmeasured = "because the server gave the change up next to edits of " + strings.Join(answer.Stopped, " and ") + ", and no time was seen"
 	answer.Notes = append(answer.Notes, Note{
 		Code: "deadlock",
-		Text: "reads may wait too: in the scratch server this change was the one that the server ended in a deadlock with edits of " +
-			strings.Join(answer.Stopped, " and ") + ", and it can end like that in production. Run it when nobody edits them",
+		Text: "reads may wait too: the scratch server gave this change up because of edits of " +
+			strings.Join(answer.Stopped, " and ") + ", and it can fail like that in production. Run it when nobody edits them",
+	})
+	j.mayFail(answer, about)
+}
+
+// mayFail says that a change which adds a foreign key can fail before MySQL 8, where nothing keeps those who edit the
+// parents from looking into the table while it gets its new name. Whether that happens is a matter of the moment, so it
+// does not wait until it was seen.
+func (j *Judge) mayFail(answer *Answer, about *subject) {
+	if j.lab.Dialect.MariaDB || j.lab.Dialect.Version >= eight || len(about.added) == 0 || answer.Verdict != WritesWait && answer.Verdict != AllWait {
+		return
+	}
+
+	answer.Notes = append(answer.Notes, Note{
+		Code: "may-fail",
+		Text: "it can fail while rows that lead to the new key are deleted or their keys changed, with a deadlock or with error 1025 " +
+			"(Table is being used in foreign key check). Run it when nobody does that",
 	})
 }

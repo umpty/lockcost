@@ -99,6 +99,7 @@ The second line is for MySQL 8 and later, and MariaDB and MySQL 5.7 do not know 
 - The size of a table is not known any more after a trigger, a cascade or a function changed it.
 - When a table that is copied has a key to a table in use, the copy can hold rows of that parent, as on MySQL 9.7 and 26.10. A write to the parent then waits, holding the child open, while the copy waits for that write at its end. The server does not see that as a deadlock: after `innodb_lock_wait_timeout`, 50 s by default, one of the two fails, and until then reads of the child stand still. lockcost says so when it sees it, with the setting of production as the longest time. The scratch server of MySQL 9 gets at most 100,000 rows for such a copy, because it needs about 2 KB of memory for each row. When it still runs out of its 1 GB, the answer says so.
 - Adding a foreign key names every table up the chain that a cascade leads from.
+- Before MySQL 8, a change that adds a foreign key can fail while rows that lead to it are deleted or their keys changed, with a deadlock or with error 1025 (`Table is being used in foreign key check`). Run it when nobody does that.
 - It judges the lock, not whether your rows fit. Where a value could be refused, a note says so, with a query that looks for it.
 - It supports MySQL 5.7, 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4 and MariaDB 10.5, 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
 - It does not judge Galera clusters and engines other than InnoDB. Aurora changes tables in its own way and needs an empty Aurora server with `--server`.

@@ -155,11 +155,12 @@ func GaveUp(err error) bool {
 	return ok && said.Number == waitedLong
 }
 
-// Deadlocked reports whether the server ended a statement because it and another session waited for each other.
-func Deadlocked(err error) bool {
-	const deadlock = 1213
+// GaveWay reports whether the server gave a statement up because of what others did at the same time: a deadlock, or
+// before MySQL 8 a rename that found the table in the middle of a check of a foreign key.
+func GaveWay(err error) bool {
+	const deadlock, renameFailed = 1213, 1025
 
 	said, ok := errors.AsType[*mysql.MySQLError](err)
 
-	return ok && said.Number == deadlock
+	return ok && (said.Number == deadlock || said.Number == renameFailed && strings.Contains(said.Message, "foreign key check"))
 }

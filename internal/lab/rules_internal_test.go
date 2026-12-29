@@ -160,10 +160,13 @@ func TestSpreadsTheBytesOfARow(t *testing.T) {
 	}
 }
 
-func TestTellsADeadlockFromAWaitThatEnded(t *testing.T) {
+func TestTellsWhenTheServerGaveWayFromOtherErrors(t *testing.T) {
 	t.Parallel()
 
-	if !Deadlocked(&mysql.MySQLError{Number: 1213}) || Deadlocked(&mysql.MySQLError{Number: waitedLong}) || Deadlocked(nil) {
-		t.Error("a deadlock is not told from other errors")
+	rename := &mysql.MySQLError{Number: 1025, Message: "Error on rename of './a' to './b' (errno: 183 - Table is being used in foreign key check)"}
+	full := &mysql.MySQLError{Number: 1025, Message: "Error on rename of './a' to './b' (errno: 28 - No space left on device)"}
+
+	if !GaveWay(&mysql.MySQLError{Number: 1213}) || !GaveWay(rename) || GaveWay(full) || GaveWay(&mysql.MySQLError{Number: waitedLong}) || GaveWay(nil) {
+		t.Error("an error about others is not told from the rest")
 	}
 }

@@ -333,9 +333,38 @@ func TestAnswersForAChangeThatTheServerEndedInADeadlock(t *testing.T) {
 	judging(nil).deadlocked(answer, about)
 
 	told := slices.ContainsFunc(answer.Notes, func(n Note) bool {
-		return n.Code == "deadlock" && strings.HasPrefix(n.Text, "reads may wait too: in the scratch server this change was the one that the server ended in a deadlock")
+		return n.Code == "deadlock" && strings.HasPrefix(n.Text, "reads may wait too: the scratch server gave this change up because of edits of")
 	})
-	if answer.Verdict != WritesWait || !slices.Equal(answer.Stopped, []string{orders, relative}) || !told || !strings.Contains(answer.Unmeasured, "deadlock") {
+	if answer.Verdict != WritesWait || !slices.Equal(answer.Stopped, []string{orders, relative}) || !told || !strings.Contains(answer.Unmeasured, "gave the change up") {
 		t.Errorf("%s on %q, %q, %+v", answer.Verdict, answer.Stopped, answer.Unmeasured, answer.Notes)
+	}
+}
+
+func TestSaysThatANewKeyCanFailBeforeMySQL8(t *testing.T) {
+	t.Parallel()
+
+	added := []sqltext.Name{{Table: relative}}
+
+	for name, test := range map[string]struct {
+		dialect sqltext.Dialect
+		added   []sqltext.Name
+		verdict Verdict
+		told    bool
+	}{
+		"5.7":            {sqltext.Dialect{Version: 50744}, added, WritesWait, true},
+		"5.7, reads too": {sqltext.Dialect{Version: 50744}, added, AllWait, true},
+		"5.7, no key":    {sqltext.Dialect{Version: 50744}, nil, WritesWait, false},
+		"5.7, a moment":  {sqltext.Dialect{Version: 50744}, added, Moment, false},
+		"8.0":            {sqltext.Dialect{Version: 80046}, added, WritesWait, false},
+		"MariaDB":        {sqltext.Dialect{Version: 100629, MariaDB: true}, added, WritesWait, false},
+	} {
+		judge := judging(nil)
+		judge.lab.Dialect = test.dialect
+		answer := &Answer{Verdict: test.verdict}
+		judge.mayFail(answer, &subject{added: test.added})
+
+		if told := len(answer.Notes) == 1 && strings.Contains(answer.Notes[0].Text, "error 1025"); told != test.told {
+			t.Errorf("%s: %+v", name, answer.Notes)
+		}
 	}
 }

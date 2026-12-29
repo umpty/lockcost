@@ -591,7 +591,13 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	mayFail := slices.ContainsFunc(answer.Notes, func(n noted) bool {
 		return strings.Contains(n.Text, "one of the two fails with error 1205: this change, or the edit")
 	})
-	if truth.failed != nil && (!mayFail || !strings.Contains(truth.failed.Error(), "Error 1205")) {
+	gaveWay := slices.ContainsFunc(answer.Notes, func(n noted) bool {
+		return strings.HasPrefix(n.Text, "it can fail while rows that lead to the new key are deleted")
+	})
+	gaveWay = gaveWay && truth.failed != nil && (strings.Contains(truth.failed.Error(), "Error 1213") ||
+		strings.Contains(truth.failed.Error(), "Error 1025") && strings.Contains(truth.failed.Error(), "foreign key check"))
+
+	if truth.failed != nil && !gaveWay && (!mayFail || !strings.Contains(truth.failed.Error(), "Error 1205")) {
 		t.Errorf("%s: %v", statement, truth.failed)
 	}
 
