@@ -108,6 +108,12 @@ func proofs() []proof {
 			setup:     child + " ON DELETE CASCADE; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE)",
 			statement: "DROP TABLE k", also: []string{"p", "k"},
 		},
+		{
+			setup: "CREATE TABLE o LIKE base; INSERT INTO o SELECT * FROM base WHERE id <= 5000; " +
+				"ALTER TABLE p ADD CONSTRAINT c FOREIGN KEY (user_id) REFERENCES o (id) ON DELETE CASCADE; " + child + " ON DELETE CASCADE; " +
+				"CREATE TABLE k (id INT PRIMARY KEY, t_id INT, FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE SET NULL)",
+			statement: "DROP TABLE k", also: []string{"p", "k"},
+		},
 		{statement: "UPDATE t SET total = total + 1"},
 		{statement: "DELETE FROM t WHERE note = 'nothing'"},
 	}...)
