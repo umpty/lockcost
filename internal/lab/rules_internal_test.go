@@ -170,3 +170,31 @@ func TestTellsWhenTheServerGaveWayFromOtherErrors(t *testing.T) {
 		t.Error("an error about others is not told from the rest")
 	}
 }
+
+func TestWaitsForTheTableThatIsStillGoing(t *testing.T) {
+	t.Parallel()
+
+	going := &mysql.MySQLError{Number: 1813, Message: "Tablespace '`shop`.`k`' exists."}
+	other := &mysql.MySQLError{Number: 1050}
+
+	for name, test := range map[string]struct {
+		answers []error
+		want    error
+		calls   int
+	}{
+		"there at once":  {[]error{nil}, nil, 1},
+		"gone later":     {[]error{going, going, nil}, nil, 3},
+		"another reason": {[]error{other, nil}, other, 1},
+	} {
+		calls := 0
+		err := onceGone(t.Context(), func() error {
+			calls++
+
+			return test.answers[calls-1]
+		})
+
+		if !errors.Is(err, test.want) || calls != test.calls {
+			t.Errorf("%s: %v after %d calls", name, err, calls)
+		}
+	}
+}
