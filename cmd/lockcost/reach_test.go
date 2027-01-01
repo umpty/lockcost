@@ -365,12 +365,17 @@ func TestDropsATableAtTheEndOfAChainInAMoment(t *testing.T) {
 	migration := save(t, directory, "migration.sql", "DROP TABLE returns;\n")
 
 	// Production says how large the tables are, which keeps the made-up ones small.
-	said := `{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n"
+	var said strings.Builder
+
+	said.WriteString(`{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n")
+
 	for _, table := range []string{"countries", "users", "orders", "items", "returns"} {
-		said += `{"table": "` + table + `", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 60000, "data": 6291456, "indexes": 2097152}` + "\n"
+		said.WriteString(`{"table": "` + table + `", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 60000, "data": 6291456, "indexes": 2097152}` + "\n")
 	}
 
-	facts := save(t, directory, "facts.json", said+`{"end": 1}`+"\n")
+	said.WriteString(`{"end": 1}` + "\n")
+
+	facts := save(t, directory, "facts.json", said.String())
 
 	out, problems, code := program(t, nil, checks, "--json", serverOption, mysqlImage, factsOption, facts, schemaOption, schema, migration)
 
