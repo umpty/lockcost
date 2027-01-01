@@ -63,7 +63,7 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 
 	// Once is enough to see that an edit of a parent and the statement wait for each other, and each time costs as long as the
 	// server lets the edit wait. Later runs leave edits and deletes of those parents out.
-	beats, err := l.listen(ctx, watched, l.spared(statement, read, watched))
+	beats, err := l.listen(ctx, watched, l.lockups[statement])
 	if err != nil {
 		return Run{}, err
 	}
@@ -120,21 +120,6 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run.Rebuilt = rebuilt(before, after)
 
 	return run, nil
-}
-
-// spared lists the tables of which no rows are deleted or edited next to a statement. A drop does not go through rows,
-// and it would only wait for such a delete and all that it takes with it further down.
-func (l *Lab) spared(statement string, read sqltext.Statement, watched []sqltext.Name) []sqltext.Name {
-	if read.Read().Kind != sqltext.DropTable {
-		return l.lockups[statement]
-	}
-
-	spared := make([]sqltext.Name, 0, len(watched))
-	for _, table := range watched {
-		spared = append(spared, l.Same(table))
-	}
-
-	return spared
 }
 
 // remember keeps what was seen of a lockup for the later runs of a statement, which no longer set the stage for it.

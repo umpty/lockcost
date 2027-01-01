@@ -364,7 +364,15 @@ func TestDropsATableAtTheEndOfAChainInAMoment(t *testing.T) {
 		"CREATE TABLE returns (id INT AUTO_INCREMENT PRIMARY KEY, up INT, note VARCHAR(40), FOREIGN KEY (up) REFERENCES items (id) ON DELETE SET NULL);\n")
 	migration := save(t, directory, "migration.sql", "DROP TABLE returns;\n")
 
-	out, problems, code := program(t, nil, checks, "--json", serverOption, mysqlImage, schemaOption, schema, migration)
+	// Production says how large the tables are, which keeps the made-up ones small.
+	said := `{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n"
+	for _, table := range []string{"countries", "users", "orders", "items", "returns"} {
+		said += `{"table": "` + table + `", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 60000, "data": 6291456, "indexes": 2097152}` + "\n"
+	}
+
+	facts := save(t, directory, "facts.json", said+`{"end": 1}`+"\n")
+
+	out, problems, code := program(t, nil, checks, "--json", serverOption, mysqlImage, factsOption, facts, schemaOption, schema, migration)
 
 	var document answers
 	check(t, json.Unmarshal([]byte(out), &document))

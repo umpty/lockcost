@@ -170,7 +170,8 @@ func chains() []proof {
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"n"},
 		},
 		{
-			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, FOREIGN KEY (id) REFERENCES t (id)); INSERT INTO n SELECT id, total FROM t",
+			// The column that nothing uses makes the copy long enough to tell who waits for it.
+			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, pad CHAR(250) NOT NULL DEFAULT 'x', FOREIGN KEY (id) REFERENCES t (id)); INSERT INTO n (id, total) SELECT id, total FROM t",
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
 		},
 		{
@@ -1023,7 +1024,9 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 					// A table that is dropped or renamed is gone for the witness too, and so is a column.
 					if err != nil {
-						if !strings.Contains(err.Error(), "1146") && !strings.Contains(err.Error(), "1054") {
+						// A session that is on its way to a table while it is dropped can be told that it ran into a deadlock.
+						dropped := statement == "DROP TABLE "+table && strings.Contains(err.Error(), "1213")
+						if !dropped && !strings.Contains(err.Error(), "1146") && !strings.Contains(err.Error(), "1054") {
 							t.Errorf("%s next to %s: %v", query, statement, err)
 						}
 
