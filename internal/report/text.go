@@ -144,7 +144,7 @@ func headline(answer *judge.Answer, limit time.Duration) (word, code, text strin
 	case judge.WritesWait:
 		text = "writes to " + stopped + " stand still, reads go on" + how
 	case judge.AllWait:
-		text = "reads and writes of " + stopped + " stand still" + how
+		text = allWait(answer, stopped, how)
 	}
 
 	if !answer.Finding(limit) {
@@ -152,6 +152,15 @@ func headline(answer *judge.Answer, limit time.Duration) (word, code, text strin
 	}
 
 	return "LOCKS", bad, text
+}
+
+// allWait says that reads stand still, or that they may when the answer says that it did not see it.
+func allWait(answer *judge.Answer, stopped, how string) string {
+	if slices.ContainsFunc(answer.Notes, func(n judge.Note) bool { return n.Code == "lockup" || n.Code == "unmeasured-reads" }) {
+		return "writes to " + stopped + " stand still, reads may too" + how
+	}
+
+	return "reads and writes of " + stopped + " stand still" + how
 }
 
 // manner tells between brackets how the server does it.

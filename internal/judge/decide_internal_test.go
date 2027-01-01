@@ -263,20 +263,108 @@ func TestDoesNotUseOldStatistics(t *testing.T) {
 	}
 }
 
+const relative = "parent"
+
 func TestNamesTheTablesOfWhichRowsWereHeld(t *testing.T) {
 	t.Parallel()
 
 	const ms = time.Millisecond
 
-	parent := sqltext.Name{Table: "parent"}
+	parent := sqltext.Name{Table: relative}
 	seen := took(200*ms, 800*ms, 0, 790*ms)
-	seen.runs[1].Held = []sqltext.Name{parent, {Table: "elsewhere"}}
+	seen.runs[1].Held, seen.runs[1].LockedUp = []sqltext.Name{parent, {Table: "elsewhere"}}, true
 
 	about := &subject{targets: []sqltext.Name{{Table: orders}}, around: []sqltext.Name{parent}}
 	answer := &Answer{Statement: one(t, addColumn)}
 	judging(nil).decide(answer, about, &word{clauses: sqltext.Clauses{Algorithm: byCopy, Lock: shared}, known: true}, seen)
 
-	if want := []string{orders, "parent"}; !slices.Equal(answer.Stopped, want) {
+	if want := []string{orders, relative}; !slices.Equal(answer.Stopped, want) {
 		t.Errorf("stopped %q, want %q", answer.Stopped, want)
+	}
+
+	told := slices.IndexFunc(answer.Notes, func(n Note) bool {
+		return strings.HasPrefix(n.Text, "reads may wait too: this change and edits of parent can hold each other up") && strings.Contains(n.Text, "50 s (the default, it was not asked)") && strings.Contains(n.Text, "one of the two fails with error 1205: this change, or the edit")
+	})
+	if answer.Verdict != AllWait || answer.Lockup != 50*time.Second || told < 0 {
+		t.Errorf("%s, %v, %+v", answer.Verdict, answer.Lockup, answer.Notes)
+	}
+}
+
+// The sessions that lockcost puts next to a change can hold it up for longer than it works.
+func TestTakesTheLowestTimeFromTheRunThatNothingHeldUp(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	seen := took(2000*ms, 8000*ms, 0, 0)
+	size := &sizing{}
+	size.real.Rows = 4000
+	held := seen.fastest(size)
+
+	seen.quiet = &trial{run: lab.Run{Took: 100 * ms}, rows: 4000, bytes: 4 << 20}
+	if got := seen.fastest(size); got > 0.11 || held < 4*got {
+		t.Errorf("%v s with a quiet run, %v s without", got, held)
+	}
+}
+
+func TestSaysNothingOfALockupThatWasNotSeen(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	parent := sqltext.Name{Table: relative}
+	seen := took(200*ms, 800*ms, 0, 790*ms)
+	seen.runs[1].Held = []sqltext.Name{parent}
+
+	about := &subject{targets: []sqltext.Name{{Table: orders}}, around: []sqltext.Name{parent}}
+	answer := &Answer{Statement: one(t, addColumn)}
+	judging(nil).decide(answer, about, &word{clauses: sqltext.Clauses{Algorithm: byCopy, Lock: shared}, known: true}, seen)
+
+	if want := []string{orders, relative}; !slices.Equal(answer.Stopped, want) || answer.Verdict != WritesWait || answer.Lockup != 0 || len(answer.Notes) > 1 {
+		t.Errorf("%s on %q, %v, %+v", answer.Verdict, answer.Stopped, answer.Lockup, answer.Notes)
+	}
+}
+
+func TestAnswersForAChangeThatTheServerEndedInADeadlock(t *testing.T) {
+	t.Parallel()
+
+	about := &subject{targets: []sqltext.Name{{Table: orders}}, added: []sqltext.Name{{Table: relative}}}
+	answer := &Answer{Statement: one(t, addColumn)}
+	judging(nil).deadlocked(answer, about)
+
+	told := slices.ContainsFunc(answer.Notes, func(n Note) bool {
+		return n.Code == "deadlock" && strings.HasPrefix(n.Text, "reads may wait too: the scratch server gave this change up because of edits of")
+	})
+	if answer.Verdict != WritesWait || !slices.Equal(answer.Stopped, []string{orders, relative}) || !told || !strings.Contains(answer.Unmeasured, "gave the change up") {
+		t.Errorf("%s on %q, %q, %+v", answer.Verdict, answer.Stopped, answer.Unmeasured, answer.Notes)
+	}
+}
+
+func TestSaysThatANewKeyCanFailBeforeMySQL8(t *testing.T) {
+	t.Parallel()
+
+	added := []sqltext.Name{{Table: relative}}
+
+	for name, test := range map[string]struct {
+		dialect sqltext.Dialect
+		added   []sqltext.Name
+		verdict Verdict
+		told    bool
+	}{
+		"5.7":            {sqltext.Dialect{Version: 50744}, added, WritesWait, true},
+		"5.7, reads too": {sqltext.Dialect{Version: 50744}, added, AllWait, true},
+		"5.7, no key":    {sqltext.Dialect{Version: 50744}, nil, WritesWait, false},
+		"5.7, a moment":  {sqltext.Dialect{Version: 50744}, added, Moment, false},
+		"8.0":            {sqltext.Dialect{Version: 80046}, added, WritesWait, false},
+		"MariaDB":        {sqltext.Dialect{Version: 100629, MariaDB: true}, added, WritesWait, false},
+	} {
+		judge := judging(nil)
+		judge.lab.Dialect = test.dialect
+		answer := &Answer{Verdict: test.verdict}
+		judge.mayFail(answer, &subject{added: test.added})
+
+		if told := len(answer.Notes) == 1 && strings.Contains(answer.Notes[0].Text, "error 1025"); told != test.told {
+			t.Errorf("%s: %+v", name, answer.Notes)
+		}
 	}
 }

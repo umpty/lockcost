@@ -33,6 +33,8 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 		return answer, err
 	}
 
+	j.lab.Forget()
+
 	err := j.draw(ctx)
 	if err == nil {
 		err = j.answer(ctx, &answer)
@@ -48,6 +50,7 @@ func (j *Judge) Statement(ctx context.Context, statement sqltext.Statement) (Ans
 	}
 
 	if err != nil {
+		err = j.lab.Memory(ctx, err)
 		answer = Answer{Statement: statement, Verdict: Unjudged, Reason: statement.Hide(err.Error())}
 	}
 
@@ -230,6 +233,8 @@ type subject struct {
 	targets []sqltext.Name
 	// around are the tables that foreign keys tie to the targets before or after the change.
 	around []sqltext.Name
+	// added are the tables that the statement ties to its targets, which were not tied before.
+	added []sqltext.Name
 	// far are those of them that only a trigger or a cascade leads from. They need no more than a few rows.
 	far    []sqltext.Name
 	before map[sqltext.Name]*lab.Shape
@@ -333,7 +338,7 @@ func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *s
 		return about, err //nolint:wrapcheck // the lab says what it did
 	}
 
-	err = j.surround(ctx, about)
+	err = j.surround(ctx, about, about.targets)
 	if err != nil {
 		return about, err
 	}
@@ -361,10 +366,10 @@ func (j *Judge) look(ctx context.Context, statement sqltext.Statement, change *s
 }
 
 // surround adds the tables whose changes come to the targets by a trigger or a cascade. They stand still with them.
-func (j *Judge) surround(ctx context.Context, about *subject) error {
-	same := make([]sqltext.Name, 0, len(about.targets))
-	for _, target := range about.targets {
-		same = append(same, j.lab.Same(target))
+func (j *Judge) surround(ctx context.Context, about *subject, from []sqltext.Name) error {
+	same := make([]sqltext.Name, 0, len(from))
+	for _, name := range from {
+		same = append(same, j.lab.Same(name))
 	}
 
 	for _, name := range j.graph.before(same) {
@@ -494,7 +499,14 @@ func (j *Judge) compare(ctx context.Context, about *subject) error {
 	for _, relative := range added {
 		if !slices.Contains(about.around, relative) {
 			about.around = append(about.around, relative)
+			about.added = append(about.added, relative)
 		}
+	}
+
+	// What the change ties to a new parent is locked too, so everything that leads to that parent stands still with it.
+	err = j.surround(ctx, about, about.added)
+	if err != nil {
+		return err
 	}
 
 	if about.kept, err = j.lab.Snapshot(ctx, about.all()); err != nil {

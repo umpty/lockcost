@@ -38,6 +38,11 @@ type Run struct {
 	Bytes      int64
 	// Held are the tables of which rows the statement kept locked, as the server told while it ran.
 	Held []sqltext.Name
+	// LockedUp says that the statement and a write of somebody else waited for each other.
+	LockedUp bool
+	// Lockup is how long the statement waited for a write of somebody else that waited for it, which the server ends after
+	// innodb_lock_wait_timeout. It is not in Took, because it does not grow with the table.
+	Lockup time.Duration
 	// Grown is how much larger the table is on disk.
 	Grown int64
 	// Refused is the error of the server when it did not take the statement.
@@ -56,7 +61,9 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 		return Run{}, err
 	}
 
-	beats, err := l.listen(ctx, watched)
+	// Once is enough to see that an edit of a parent and the statement wait for each other, and each time costs as long as the
+	// server lets the edit wait. Later runs leave edits and deletes of those parents out.
+	beats, err := l.listen(ctx, watched, l.lockups[statement])
 	if err != nil {
 		return Run{}, err
 	}
@@ -73,14 +80,14 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 
 	holding := &rowLocks{stop: func() {}}
 	if len(watched) > 0 {
-		holding = l.holdsRows(ctx)
+		holding = l.holdsRows(ctx, watched)
 	}
 
 	copied, refused := l.carry(ctx, read)
 
 	ended := time.Now()
 
-	run.Held = holding.end()
+	run.Held, run.LockedUp = holding.end()
 
 	beats.end()
 
@@ -95,6 +102,8 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 
 	run.Took, run.Copied, run.Refused = ended.Sub(started), copied, refused
 	run.Stalls = beats.stalls(started, ended)
+	run.Lockup = l.lockup(ctx, &run)
+	l.remember(statement, &run)
 
 	operationsAfter, bytesAfter, err := l.disk(ctx)
 	if err != nil {
@@ -111,6 +120,36 @@ func (l *Lab) Run(ctx context.Context, statement string, watched []sqltext.Name)
 	run.Rebuilt = rebuilt(before, after)
 
 	return run, nil
+}
+
+// remember keeps what was seen of a lockup for the later runs of a statement, which no longer set the stage for it.
+func (l *Lab) remember(statement string, run *Run) {
+	if run.LockedUp {
+		l.lockups[statement] = run.Held
+	} else if held, known := l.lockups[statement]; known {
+		run.LockedUp, run.Held = true, held
+	}
+}
+
+// lockup takes the wait that the server ended by its limit off the time of a statement that held rows of other tables.
+func (l *Lab) lockup(ctx context.Context, run *Run) time.Duration {
+	if !run.LockedUp {
+		return 0
+	}
+
+	var seconds int64
+	if err := l.pool.QueryRowContext(ctx, "SELECT @@innodb_lock_wait_timeout").Scan(&seconds); err != nil {
+		return 0
+	}
+
+	limit := time.Duration(seconds) * time.Second
+	if run.Took < limit {
+		return 0
+	}
+
+	run.Took -= limit
+
+	return limit
 }
 
 // rebuilt reports whether a table was written anew. Its number changes then, also when it gets another name in the same
@@ -257,7 +296,7 @@ func (b *beats) end() {
 }
 
 // listen starts a reader and a writer for each table and returns when each got through once.
-func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error) {
+func (l *Lab) listen(ctx context.Context, tables, spare []sqltext.Name) (*beats, error) {
 	ctx, stop := context.WithCancel(ctx)
 	heard := &beats{stop: stop}
 
@@ -272,15 +311,46 @@ func (l *Lab) listen(ctx context.Context, tables []sqltext.Name) (*beats, error)
 				return nil, fmt.Errorf("watch %s: %w", table, err)
 			}
 
-			heard.group.Go(func() {
-				defer session.Close() //nolint:errcheck // the session has nothing left to lose
+			if slices.Contains(spare, l.Same(table)) {
+				act.removes, act.edits = nil, nil
+			}
 
-				heard.pulse(ctx, session, act, about)
-			})
+			heard.start(ctx, session, act, about)
+
+			if len(act.edits) > 0 {
+				if err := l.editing(ctx, heard, about, act.edits); err != nil {
+					heard.end()
+
+					return nil, fmt.Errorf("watch %s: %w", table, err)
+				}
+			}
 		}
 	}
 
 	return heard, nil
+}
+
+// start keeps a witness at work until the statement is done.
+func (b *beats) start(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
+	mine := *about
+
+	b.group.Go(func() {
+		defer session.Close() //nolint:errcheck // the session has nothing left to lose
+
+		b.pulse(ctx, session, act, &mine)
+	})
+}
+
+// editing adds the session that edits rows of a table that others refer to.
+func (l *Lab) editing(ctx context.Context, heard *beats, about *beat, edits []removal) error {
+	session, err := l.session(ctx, l.Schema)
+	if err != nil {
+		return err
+	}
+
+	heard.start(ctx, session, &witness{removes: edits}, about)
+
+	return nil
 }
 
 // prepared opens a session that did its work once.
@@ -290,18 +360,13 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 		return nil, nil, err
 	}
 
-	// A wait for a row that nothing can end while this session holds a table is given up soon. The wait goes on in the next try.
-	if err = each(ctx, session, "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
-		return nil, nil, errors.Join(err, session.Close())
-	}
-
 	act := reader(about.table)
 	if about.writes {
 		act, err = l.writer(ctx, session, about.table, others)
 	}
 
 	if err == nil {
-		_, err = act.act(ctx, session)
+		err = act.act(ctx, session)
 	}
 
 	if err != nil {
@@ -312,22 +377,10 @@ func (l *Lab) prepared(ctx context.Context, about *beat, others []sqltext.Name) 
 }
 
 func (b *beats) pulse(ctx context.Context, session *sql.Conn, act *witness, about *beat) {
-	var waiting time.Time
-
 	for ctx.Err() == nil {
 		about.from = time.Now()
-		gaveUp, err := act.act(context.WithoutCancel(ctx), session)
+		err := act.act(context.WithoutCancel(ctx), session)
 		about.to = time.Now()
-
-		// Waits that the server gave up one after the other are one wait.
-		if !waiting.IsZero() {
-			about.from = waiting
-		}
-
-		waiting = time.Time{}
-		if gaveUp {
-			waiting = about.from
-		}
 
 		b.lock.Lock()
 		b.slow = append(b.slow, *about)

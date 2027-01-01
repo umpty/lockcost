@@ -147,3 +147,20 @@ func (i *index) under(renamed map[string]string) string {
 
 	return columns
 }
+
+// GaveUp reports whether the server ended a statement because it had waited for a lock for as long as it may.
+func GaveUp(err error) bool {
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && said.Number == waitedLong
+}
+
+// GaveWay reports whether the server gave a statement up because of what others did at the same time: a deadlock, or
+// before MySQL 8 a rename that found the table in the middle of a check of a foreign key.
+func GaveWay(err error) bool {
+	const deadlock, renameFailed = 1213, 1025
+
+	said, ok := errors.AsType[*mysql.MySQLError](err)
+
+	return ok && (said.Number == deadlock || said.Number == renameFailed && strings.Contains(said.Message, "foreign key check"))
+}

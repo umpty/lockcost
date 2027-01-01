@@ -9,7 +9,7 @@ SET @variables = IF(VERSION() LIKE '%MariaDB%', 'information_schema', 'performan
 SET @question = CONCAT('SELECT JSON_OBJECT(''variable'', LOWER(variable_name), ''value'', variable_value) FROM ', @variables, '.global_variables
   WHERE LOWER(variable_name) IN (''alter_algorithm'', ''aurora_version'', ''character_set_server'', ''collation_server'', ''explicit_defaults_for_timestamp'',
   ''foreign_key_checks'', ''innodb_autoinc_lock_mode'', ''innodb_buffer_pool_size'', ''innodb_default_row_format'',
-  ''innodb_file_per_table'', ''innodb_instant_alter_column_allowed'', ''innodb_online_alter_log_max_size'', ''innodb_page_size'',
+  ''innodb_file_per_table'', ''innodb_instant_alter_column_allowed'', ''innodb_lock_wait_timeout'', ''innodb_online_alter_log_max_size'', ''innodb_page_size'',
   ''innodb_sort_buffer_size'', ''innodb_stats_on_metadata'', ''innodb_strict_mode'', ''log_bin'', ''lower_case_table_names'',
   ''old_alter_table'', ''old_mode'', ''sql_mode'', ''transaction_isolation'', ''tx_isolation'', ''wsrep_on'')');
 PREPARE question FROM @question;

@@ -98,24 +98,24 @@ func TestTellsWhatIsOfSomebodyElse(t *testing.T) {
 func TestNamesEveryRightThatIsMissing(t *testing.T) {
 	t.Parallel()
 
-	if got := lacking([]string{"GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"}, "SYSTEM_VARIABLES_ADMIN"); got != nil {
+	if got := lacking([]string{"GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"}, "SESSION_VARIABLES_ADMIN"); got != nil {
 		t.Errorf("root lacks %q", got)
 	}
 
 	some := "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, PROCESS, REFERENCES, INDEX, ALTER, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, TRIGGER ON *.* TO `a`@`%`"
-	if got := lacking([]string{some, "GRANT EVENT ON `shop`.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT", "SUPER", "SYSTEM_VARIABLES_ADMIN"}) {
+	if got := lacking([]string{some, "GRANT EVENT ON `shop`.* TO `a`@`%`"}, "SESSION_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT", "SUPER", "SESSION_VARIABLES_ADMIN"}) {
 		t.Errorf("lacks %q", got)
 	}
 
-	if got := lacking([]string{some, "GRANT SUPER ON *.* TO `a`@`%`", "GRANT AUDIT_ADMIN,SYSTEM_VARIABLES_ADMIN,SHOW_ROUTINE ON *.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT"}) {
+	if got := lacking([]string{some, "GRANT SUPER ON *.* TO `a`@`%`", "GRANT AUDIT_ADMIN,SESSION_VARIABLES_ADMIN,SHOW_ROUTINE ON *.* TO `a`@`%`"}, "SESSION_VARIABLES_ADMIN"); !slices.Equal(got, []string{"SHOW DATABASES", "EVENT"}) {
 		t.Errorf("dynamic rights: %q", got)
 	}
 
-	if got := lacking([]string{some}); slices.Contains(got, "SYSTEM_VARIABLES_ADMIN") || !slices.Contains(got, "SUPER") {
+	if got := lacking([]string{some}); slices.Contains(got, "SESSION_VARIABLES_ADMIN") || !slices.Contains(got, "SUPER") {
 		t.Errorf("MariaDB lacks %q", got)
 	}
 
-	if got := lacking([]string{some, "GRANT SUPER, SHOW DATABASES, EVENT, SYSTEM_VARIABLES_ADMIN ON *.* TO `a`@`%`"}, "SYSTEM_VARIABLES_ADMIN"); len(got) > 0 {
+	if got := lacking([]string{some, "GRANT SUPER, SHOW DATABASES, EVENT, SYSTEM_VARIABLES_ADMIN ON *.* TO `a`@`%`"}, "SESSION_VARIABLES_ADMIN"); len(got) > 0 {
 		t.Errorf("lacks %q", got)
 	}
 }
@@ -157,5 +157,44 @@ func TestSpreadsTheBytesOfARow(t *testing.T) {
 
 	if got := (&Filling{Shape: shape}).lengths(); got["short"] != 3 || got["long"] != longText {
 		t.Errorf("no known size: %v", got)
+	}
+}
+
+func TestTellsWhenTheServerGaveWayFromOtherErrors(t *testing.T) {
+	t.Parallel()
+
+	rename := &mysql.MySQLError{Number: 1025, Message: "Error on rename of './a' to './b' (errno: 183 - Table is being used in foreign key check)"}
+	full := &mysql.MySQLError{Number: 1025, Message: "Error on rename of './a' to './b' (errno: 28 - No space left on device)"}
+
+	if !GaveWay(&mysql.MySQLError{Number: 1213}) || !GaveWay(rename) || GaveWay(full) || GaveWay(&mysql.MySQLError{Number: waitedLong}) || GaveWay(nil) {
+		t.Error("an error about others is not told from the rest")
+	}
+}
+
+func TestWaitsForTheTableThatIsStillGoing(t *testing.T) {
+	t.Parallel()
+
+	going := &mysql.MySQLError{Number: 1813, Message: "Tablespace '`shop`.`k`' exists."}
+	other := &mysql.MySQLError{Number: 1050}
+
+	for name, test := range map[string]struct {
+		answers []error
+		want    error
+		calls   int
+	}{
+		"there at once":  {[]error{nil}, nil, 1},
+		"gone later":     {[]error{going, going, nil}, nil, 3},
+		"another reason": {[]error{other, nil}, other, 1},
+	} {
+		calls := 0
+		err := onceGone(t.Context(), func() error {
+			calls++
+
+			return test.answers[calls-1]
+		})
+
+		if !errors.Is(err, test.want) || calls != test.calls {
+			t.Errorf("%s: %v after %d calls", name, err, calls)
+		}
 	}
 }

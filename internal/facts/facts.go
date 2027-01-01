@@ -365,6 +365,22 @@ func (f *Facts) Galera() bool { return f.on("wsrep_on") }
 // Buffer is the memory that production keeps tables in.
 func (f *Facts) Buffer() int64 { return f.size("innodb_buffer_pool_size") }
 
+// LockWait is how long production lets a session wait for a row, in seconds, and whether it was asked. The default is 50.
+func (f *Facts) LockWait() (seconds int, asked bool) {
+	const usual = 50
+
+	if f == nil {
+		return usual, false
+	}
+
+	seconds, err := strconv.Atoi(f.Settings["innodb_lock_wait_timeout"])
+	if err != nil || seconds <= 0 {
+		return usual, false
+	}
+
+	return seconds, true
+}
+
 // LogSize is how many bytes of changes an online change can keep up with.
 func (f *Facts) LogSize() int64 { return f.size("innodb_online_alter_log_max_size") }
 

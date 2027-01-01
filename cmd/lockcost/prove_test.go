@@ -87,6 +87,27 @@ func proofs() []proof {
 		{statement: "RENAME TABLE t TO n"},
 		{statement: "TRUNCATE TABLE t"},
 		{statement: "DROP TABLE t"},
+		{
+			setup:     child + " ON DELETE CASCADE; CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup: "CREATE TABLE o LIKE base; INSERT INTO o SELECT * FROM base WHERE id <= 5000; " +
+				"ALTER TABLE p ADD CONSTRAINT c FOREIGN KEY (user_id) REFERENCES o (id) ON DELETE CASCADE; " + child + " ON DELETE CASCADE; " +
+				"CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup: "CREATE TABLE e LIKE base; INSERT INTO e SELECT * FROM base WHERE id <= 5000; CREATE TABLE o LIKE base; INSERT INTO o SELECT * FROM base WHERE id <= 5000; " +
+				"ALTER TABLE o ADD CONSTRAINT g FOREIGN KEY (user_id) REFERENCES e (id) ON DELETE CASCADE; " +
+				"ALTER TABLE p ADD CONSTRAINT c FOREIGN KEY (user_id) REFERENCES o (id) ON DELETE CASCADE; " + child + " ON DELETE CASCADE; " +
+				"CREATE TABLE n LIKE base; INSERT INTO n SELECT * FROM base",
+			statement: "ALTER TABLE n ADD CONSTRAINT v FOREIGN KEY (user_id) REFERENCES t (id) ON DELETE CASCADE", also: []string{"p"},
+		},
+		{
+			setup:     child + " ON DELETE CASCADE; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE)",
+			statement: "DROP TABLE k", also: []string{"p", "k"},
+		},
 		{statement: "UPDATE t SET total = total + 1"},
 		{statement: "DELETE FROM t WHERE note = 'nothing'"},
 	}...)
@@ -328,6 +349,20 @@ func (p *production) every(t *testing.T, table string) []string {
 	}
 }
 
+// editing returns a change that leaves every value as it is, of the row that parent deletes, or nothing.
+func (p *production) editing(t *testing.T, table string) string {
+	t.Helper()
+
+	gone := p.parent(t, table)
+	if gone == "" {
+		return ""
+	}
+
+	_, row, _ := strings.Cut(gone, " WHERE ")
+
+	return strings.Replace(p.every(t, table)[1], " WHERE 1 = 0", " WHERE "+row, 1)
+}
+
 // parent returns the deletion of a row that a row of another table refers to, or nothing.
 func (p *production) parent(t *testing.T, table string) string {
 	t.Helper()
@@ -481,6 +516,8 @@ type seen struct {
 	// together. The machine did it, and not a lock.
 	hiccup time.Duration
 	slow   time.Duration
+	// failed is why the statement itself did not work.
+	failed error
 }
 
 // compare runs the statement in production while others use the tables, and holds the answer against it.
@@ -550,6 +587,20 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 	p.rest(t)
 
 	truth := p.watch(t, statement, tables, free)
+	// A change may fail only where the answer says so, and then only with that error.
+	mayFail := slices.ContainsFunc(answer.Notes, func(n noted) bool {
+		return strings.Contains(n.Text, "one of the two fails with error 1205: this change, or the edit")
+	})
+	gaveWay := slices.ContainsFunc(answer.Notes, func(n noted) bool {
+		return strings.HasPrefix(n.Text, "it can fail while rows that lead to the new key are deleted")
+	})
+	gaveWay = gaveWay && truth.failed != nil && (strings.Contains(truth.failed.Error(), "Error 1213") ||
+		strings.Contains(truth.failed.Error(), "Error 1025") && strings.Contains(truth.failed.Error(), "foreign key check"))
+
+	if truth.failed != nil && !gaveWay && (!mayFail || !strings.Contains(truth.failed.Error(), "Error 1205")) {
+		t.Errorf("%s: %v", statement, truth.failed)
+	}
+
 	// Where nothing should stand still, a slow disk can stretch the moment at the end. A copy of this table takes longer.
 	least := visible + truth.hiccup
 	if answer.Algo == "INSTANT" {
@@ -595,6 +646,10 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		report += ", because " + answer.Why
 	}
 
+	if answer.Unmeasured != "" {
+		report += ", not measured " + answer.Unmeasured
+	}
+
 	t.Log(report)
 
 	// Nothing can be seen to stand still in so short a time. An answer that says that it is short agrees with that.
@@ -629,7 +684,7 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
-	if answer.Seconds == nil {
+	if answer.Seconds == nil || truth.failed != nil {
 		return
 	}
 
@@ -774,6 +829,7 @@ func (p *production) sees(t *testing.T) {
 
 	table := "t" + strconv.Itoa(number)
 	truth := p.watch(t, "ALTER TABLE "+table+" MODIFY total DECIMAL(12,3) NOT NULL, ALGORITHM=COPY, LOCK=SHARED", []string{table}, nil)
+	check(t, truth.failed)
 	visible = min(visible, truth.took/2)
 
 	if waited := truth.writes[table]; waited <= visible+truth.hiccup {
@@ -810,26 +866,22 @@ func once(session *sql.Conn, query string) error {
 	return nil
 }
 
-// undone makes a change and takes it back. That others refer to the row is an answer too. It says whether the server gave up waiting.
-func undone(session *sql.Conn, change string) (gaveUp bool, err error) {
-	if _, err = session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
-		return false, err
+// undone makes a change and takes it back. That others refer to the row is an answer too.
+func undone(session *sql.Conn, change string) error {
+	if _, err := session.ExecContext(context.Background(), "START TRANSACTION"); err != nil {
+		return err
 	}
 
 	_, changed := session.ExecContext(context.Background(), change)
-	if _, err = session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
-		return false, err
+	if _, err := session.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		return err
 	}
 
 	if changed != nil && (strings.Contains(changed.Error(), "1451") || strings.Contains(changed.Error(), "1213")) {
-		return false, nil
+		return nil
 	}
 
-	if isGivenUp(changed) {
-		return true, nil
-	}
-
-	return false, changed
+	return changed
 }
 
 // show writes out which statements wait and which locks are held, a few times while a statement runs.
@@ -866,11 +918,6 @@ func (p *production) show(t *testing.T, statement string, done chan struct{}) {
 
 		t.Logf("LOCKS next to %s:\n%s", statement, strings.Join(lines, "\n"))
 	}
-}
-
-// isGivenUp tells a wait that the server stopped, or a deadlock that it ended, and that the witness tries again after.
-func isGivenUp(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "1205") || strings.Contains(err.Error(), "1213"))
 }
 
 func drain(ctx context.Context, session *sql.Conn, query string) error {
@@ -912,10 +959,6 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			_, err = session.ExecContext(t.Context(), "USE shop")
 			check(t, err)
 
-			// A wait for a lock that nothing can end while this session holds a table is given up soon, and goes on in the next try.
-			_, err = session.ExecContext(t.Context(), "SET SESSION innodb_lock_wait_timeout = 1")
-			check(t, err)
-
 			query := "SELECT * FROM " + table + " LIMIT 1"
 			into := truth.reads
 
@@ -945,37 +988,16 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 
 				first := true
 
-				var waiting time.Time
-
 				for {
 					from := time.Now()
 					err := once(session, query)
-
-					gaveUp := isGivenUp(err)
-					if gaveUp {
-						err = nil
-					}
-
 					for _, step := range more {
 						if err == nil {
-							var gave bool
-
-							gave, err = undone(session, step)
-							gaveUp = gaveUp || gave
+							err = undone(session, step)
 						}
 					}
 
 					to := time.Now()
-
-					// A wait that the server gave up and that goes on at once is one wait.
-					if !waiting.IsZero() {
-						from = waiting
-					}
-
-					waiting = time.Time{}
-					if gaveUp {
-						waiting = from
-					}
 
 					lock.Lock()
 					if !starts.IsZero() {
@@ -1010,6 +1032,52 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 				}
 			})
 		}
+	}
+
+	// Beside the others a session edits a parent and leaves its key alone, as a program does.
+	for _, table := range tables {
+		edit := p.editing(t, table)
+		if edit == "" || changesRows(statement) {
+			continue
+		}
+
+		session, err := p.db.Conn(t.Context())
+		check(t, err)
+
+		_, err = session.ExecContext(t.Context(), "USE shop")
+		check(t, err)
+
+		ready.Add(1)
+		group.Go(func() {
+			defer session.Close()
+
+			for first := true; ; first = false {
+				from := time.Now()
+				// The server gives the wait up after its limit, and a table or a column can be gone.
+				_ = undone(session, edit) //nolint:errcheck // only how long it takes matters
+				to := time.Now()
+
+				lock.Lock()
+				if !starts.IsZero() {
+					if from.Before(starts) {
+						from = starts
+					}
+
+					truth.writes[table] = max(truth.writes[table], to.Sub(from))
+				}
+				lock.Unlock()
+
+				if first {
+					ready.Done()
+				}
+
+				select {
+				case <-done:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
 	}
 
 	ready.Add(1)
@@ -1051,9 +1119,7 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 	close(done)
 	group.Wait()
 
-	if err != nil {
-		t.Errorf("%s: %v", statement, err)
-	}
+	truth.failed = err
 
 	return truth
 }

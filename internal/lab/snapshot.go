@@ -8,6 +8,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/umpty/lockcost/internal/sqltext"
 )
@@ -383,12 +386,28 @@ func (l *Lab) arm(ctx context.Context, kept *table) error {
 
 func (l *Lab) rebuild(ctx context.Context, kept *table) error {
 	return l.own(ctx, kept.name.Table, func() error {
-		if err := each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create); err != nil {
+		create := func() error { return each(ctx, l.admin, "USE "+sqltext.Quote(kept.name.Schema), kept.create) }
+		if err := onceGone(ctx, create); err != nil {
 			return err
 		}
 
 		return l.hide(ctx, kept.name, kept.hidden)
 	})
+}
+
+// onceGone repeats making a table for as long as the server still removes the one of that name. Before MySQL 8, a table
+// that was dropped while a foreign key was being checked goes a moment later.
+func onceGone(ctx context.Context, create func() error) error {
+	const tablespaceExists = 1813
+
+	for started := time.Now(); ; time.Sleep(retryEvery) {
+		err := create()
+
+		said, ok := errors.AsType[*mysql.MySQLError](err)
+		if !ok || said.Number != tablespaceExists || time.Since(started) > goneAfter || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 // Why a table could not be made like the one in production.

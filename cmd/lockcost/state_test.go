@@ -202,7 +202,7 @@ func TestFollowsTheStateOfTheTables(t *testing.T) {
 	made.expectTogether(t, facts, []expected{
 		{
 			"CREATE TABLE full LIKE archive;\nINSERT INTO full SELECT * FROM archive;\nALTER TABLE full ADD FOREIGN KEY (customer_id) REFERENCES orders (id)",
-			waits, "orders", "",
+			waits, "customers orders settings", "",
 		},
 		{"CREATE TABLE bare LIKE archive;\nALTER TABLE bare ADD FOREIGN KEY (customer_id) REFERENCES orders (id)", moment, "", ""},
 		{"ALTER TABLE parted EXCHANGE PARTITION late WITH TABLE arch", unjudged, "", ""},
@@ -511,7 +511,7 @@ func TestRefusesAServerThatOthersNeed(t *testing.T) {
 		check(t, err)
 	}
 
-	refused("limited", "at least one that this user may not see")
+	refused("limited", "this account cannot do or see all that is needed")
 	refused("root", "a scratch server has to be empty: secret")
 
 	// What it lacks is told before anything else, but a server that others follow is refused first.
@@ -578,5 +578,33 @@ func TestEndsWithTheTerminal(t *testing.T) {
 
 	if left := made.count(t, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name LIKE 'lockcost%'"); left != 0 {
 		t.Errorf("%d databases are left", left)
+	}
+}
+
+func TestPutsBackTheWatchingOfLocksAfterAKill(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	made := produce(t, "mariadb:11.8.10", "--performance-schema=ON")
+	migration := save(t, t.TempDir(), "migration.sql", "DROP TABLE t;\n")
+	instrument := "SELECT COUNT(*) FROM performance_schema.setup_instruments WHERE name = 'wait/lock/metadata/sql/mdl' AND enabled = 'YES'"
+
+	if made.count(t, instrument) != 0 {
+		t.Skip("this server watches the locks already")
+	}
+
+	made.slowly(t, func(command *exec.Cmd) { check(t, command.Process.Kill()) })
+
+	if made.count(t, instrument) != 1 {
+		t.Fatal("the run that was killed did not switch the watching on")
+	}
+
+	_, problems, code := program(t, []string{password}, checks, serverOption, "mysql://root@"+made.address, migration)
+	if code != 3 || !strings.Contains(problems, "The instrument of metadata locks in performance_schema was switched on by that run, and is NO again") {
+		t.Errorf("exit %d: %s", code, problems)
+	}
+
+	if made.count(t, instrument) != 0 {
+		t.Error("the watching of locks is still on")
 	}
 }
