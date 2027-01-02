@@ -399,15 +399,8 @@ func TestTakesNoTimeFromWhatHeldTheChangeUp(t *testing.T) {
 	size := &sizing{}
 	size.real.Rows = 4000
 
-	seen := took(2000*ms, 40000*ms, 0, 0)
-	seen.quiet = &trial{run: lab.Run{Took: 900 * ms}, rows: 4000, bytes: 4 << 20}
-
-	if own, _, _ := seen.own(); own != 900*ms {
-		t.Errorf("the change itself takes %v", own)
-	}
-
 	// The run that gave up on an edit has almost nothing left after the wait was taken off.
-	seen = took(5*ms, 8000*ms, 0, 0)
+	seen := took(5*ms, 8000*ms, 0, 0)
 	seen.runs[0].Lockup = 50 * time.Second
 
 	if low := seen.fastest(size); low < 7.9 {

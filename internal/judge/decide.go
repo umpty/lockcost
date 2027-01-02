@@ -333,9 +333,8 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 	last := len(seen.runs) - 1
 	_, large := size.scale(seen.rows[last], seen.bytes[last])
 
-	took, operations, moved := seen.own()
-	busy := took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
-	disk := max(float64(operations)*large/DiskOperations, float64(moved)*large/DiskBytes)
+	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
+	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
 
 	if answer.Algorithm == "" && !answer.Rewrites {
 		if seen.last().Took < tellable && span(busy+disk) < time.Second {
@@ -372,20 +371,6 @@ func (j *Judge) whole(answer *Answer, table *facts.Table) float64 {
 
 	// Before it starts the server writes the pages of the table that changed in memory.
 	return read + float64(min(table.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes
-}
-
-// own is what the change itself takes at the size of the last run: what that run took and did on the disk, or less where
-// the run with nobody next to it shows that the sessions of lockcost held it up.
-func (s *sight) own() (took time.Duration, operations, moved int64) {
-	took, operations, moved = s.last().Took, s.operations, s.moved
-	if s.quiet == nil || s.quiet.rows <= 0 {
-		return took, operations, moved
-	}
-
-	share := float64(s.rows[len(s.rows)-1]) / float64(s.quiet.rows)
-
-	return min(took, time.Duration(float64(s.quiet.run.Took)*share)), min(operations, int64(float64(s.quiet.run.Operations)*share)),
-		min(moved, int64(float64(s.quiet.run.Bytes)*share))
 }
 
 // fastest carries the faster run over. Another program on this machine only makes a run slower. A run that waited until the
