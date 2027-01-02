@@ -34,6 +34,8 @@ type proof struct {
 	// open says that the honest answer is that it is not judged, and unsized that no time can be given.
 	open    bool
 	unsized bool
+	// nine says that the case is for MySQL 9 and later only.
+	nine bool
 	// there are the tables that production had before the migration. Whatever ties them to others, they are watched.
 	there []string
 }
@@ -42,7 +44,7 @@ type proof struct {
 func proofs() []proof {
 	const child = "ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)"
 
-	return append(chains(), []proof{
+	return append(append(chains(), indexes()...), []proof{
 		{statement: "ALTER TABLE t ADD COLUMN extra INT"},
 		{statement: "ALTER TABLE t ADD COLUMN extra INT NOT NULL DEFAULT 7 AFTER id"},
 		{statement: "ALTER TABLE t DROP COLUMN note"},
@@ -119,6 +121,26 @@ func proofs() []proof {
 	}...)
 }
 
+// indexes are new indexes on tables that a key ties to another. The tables have a million rows, so that it takes a while.
+func indexes() []proof {
+	const (
+		double = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'a'), note, created_at FROM t"
+		again  = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'b'), note, created_at FROM t"
+		// The key comes before the rows: copying a million rows of a table with a key takes more memory than the server has.
+		child   = "ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id); " + double + "; " + again
+		parent  = double + "; " + again + "; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))"
+		plain   = "ALTER TABLE t ADD INDEX by_total (total)"
+		virtual = "ALTER TABLE t ADD COLUMN twice DECIMAL(12,2) AS (total * 2) VIRTUAL, ADD INDEX by_total_twice (twice)"
+	)
+
+	return []proof{
+		{setup: child, statement: plain, also: []string{"p"}, nine: true},
+		{setup: child, statement: virtual, also: []string{"p"}, nine: true},
+		{setup: parent, statement: plain, also: []string{"k"}, nine: true},
+		{setup: parent, statement: virtual, also: []string{"k"}, nine: true},
+	}
+}
+
 // chains are statements whose answer depends on more than the table they name.
 func chains() []proof {
 	const (
@@ -170,7 +192,8 @@ func chains() []proof {
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"n"},
 		},
 		{
-			// The column that nothing uses makes the copy long enough to tell who waits for it.
+			// The column that nothing uses makes this copy longer, so that the waits on the child are well above half a second. The
+			// parent does not wait on MySQL 8, also not with the longer copy, and lockcost has twice named it there all the same.
 			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, pad CHAR(250) NOT NULL DEFAULT 'x', FOREIGN KEY (id) REFERENCES t (id)); INSERT INTO n (id, total) SELECT id, total FROM t",
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
 		},
@@ -207,7 +230,10 @@ func rename(statement string, number int) string {
 }
 
 // timed and missed count the times that were given and that were wrong.
-var timed, missed int
+var timed, missed, untimed int
+
+// lockedUp says that this server was seen to let a copy and an edit of its parent hold each other up.
+var lockedUp bool
 
 func TestProveAnswers(t *testing.T) {
 	image := os.Getenv("LOCKCOST_PROVE")
@@ -221,7 +247,17 @@ func TestProveAnswers(t *testing.T) {
 		FROM (SELECT a.d + 10 * b.d + 100 * c.d + 1000 * d.d + 10000 * e.d + 100000 * f.d AS n FROM digits a, digits b, digits c, digits d, digits e, digits f) numbers
 		WHERE n < %d ORDER BY n`, proofParent, proofRows))
 
+	// MySQL 9 does that only when the edit comes at the right moment, which a case cannot count on. So it is shown once, on
+	// its own, and only then is the note about it believed where no read was seen to stand.
+	if strings.Contains(image, "mysql:9.") || strings.Contains(image, "mysql:26.") {
+		lockedUp = made.holdsUp(t)
+	}
+
 	cases := proofs()
+	if !strings.Contains(image, "mysql:9.") && !strings.Contains(image, "mysql:26.") {
+		cases = slices.DeleteFunc(cases, func(p proof) bool { return p.nine })
+	}
+
 	if only := os.Getenv("LOCKCOST_CASE"); only != "" {
 		cases = slices.DeleteFunc(cases, func(p proof) bool { return !strings.Contains(p.statement, only) })
 	}
@@ -291,7 +327,7 @@ func TestProveAnswers(t *testing.T) {
 		made.compare(t, i, rename(one.statement, i), one, answers[at[i]])
 	}
 
-	t.Logf("%d of %d times were within the range", timed-missed, timed)
+	t.Logf("%d of %d times were within the range, %d not held against it because the change failed", timed-missed, timed, untimed)
 
 	if missed*20 > timed {
 		t.Errorf("more than one time in twenty was outside of the range")
@@ -366,8 +402,17 @@ func (p *production) editing(t *testing.T, table string) string {
 	}
 
 	_, row, _ := strings.Cut(gone, " WHERE ")
+	key, _, _ := strings.Cut(row, " = ")
 
-	return strings.Replace(p.every(t, table)[1], " WHERE 1 = 0", " WHERE "+row, 1)
+	// A program that edits a row leaves its key alone, and the server locks less for that.
+	_, sets, _ := strings.Cut(strings.TrimSuffix(p.every(t, table)[1], " WHERE 1 = 0"), " SET ")
+	others := slices.DeleteFunc(strings.Split(sets, ", "), func(set string) bool { return strings.HasPrefix(set, key+" = ") })
+
+	if len(others) == 0 {
+		return ""
+	}
+
+	return "UPDATE " + table + " SET " + strings.Join(others, ", ") + " WHERE " + row
 }
 
 // parent returns the deletion of a row that a row of another table refers to, or nothing.
@@ -678,8 +723,13 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("DIFFERS: %s", report)
 		}
 	case "reads and writes wait":
-		// An answer that says that reads may wait and that this was not seen agrees with whatever they did.
-		said := slices.ContainsFunc(answer.Notes, func(n noted) bool { return strings.HasPrefix(n.Text, "reads may wait too") })
+		// A server that cannot say how it changes a table, and was too quick to be watched, agrees with whatever reads did:
+		// that is MySQL 5.7, and a statement that is over at once in production too.
+		blind := strings.Contains(os.Getenv("LOCKCOST_PROVE"), "mysql:5.7") && !strings.Contains(statement, "EXCHANGE") || truth.took < 100*time.Millisecond
+		said := slices.ContainsFunc(answer.Notes, func(n noted) bool {
+			return blind && strings.HasPrefix(n.Text, "reads may wait too: this server cannot say how it does it") ||
+				lockedUp && strings.HasPrefix(n.Text, "reads may wait too: this change and edits of")
+		})
 		if len(reads) == 0 && !said {
 			t.Errorf("DIFFERS: %s", report)
 		}
@@ -691,7 +741,14 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
-	if answer.Seconds == nil || truth.failed != nil {
+	if answer.Seconds == nil {
+		return
+	}
+
+	// The time of a change that failed says nothing. How often that happens is told.
+	if truth.failed != nil {
+		untimed++
+
 		return
 	}
 
@@ -1131,4 +1188,77 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 	truth.failed = err
 
 	return truth
+}
+
+// holdsUp changes a table while somebody edits a row of its parent that the copy holds, and leaves the key of that row
+// alone. Reads of the changed table have to stand still until the server gives the edit up.
+func (p *production) holdsUp(t *testing.T) bool {
+	t.Helper()
+
+	p.do(t, "CREATE TABLE held_parent (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+		"INSERT INTO held_parent SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 1, 'x' FROM digits a, digits b, digits c, digits e",
+		"CREATE TABLE held_child (id INT AUTO_INCREMENT PRIMARY KEY, up INT NOT NULL, total DECIMAL(10,2) NOT NULL, FOREIGN KEY (up) REFERENCES held_parent (id))",
+		"INSERT INTO held_child (up, total) SELECT id, 1 FROM held_parent, digits WHERE d < 4",
+		"INSERT INTO held_child (up, total) SELECT up, total FROM held_child", "INSERT INTO held_child (up, total) SELECT up, total FROM held_child",
+		"INSERT INTO held_child (up, total) SELECT up, total FROM held_child")
+
+	session := func() *sql.Conn {
+		opened, err := p.db.Conn(context.Background())
+		check(t, err)
+
+		_, err = opened.ExecContext(context.Background(), "USE shop")
+		check(t, err)
+
+		return opened
+	}
+	changer, writer, reader := session(), session(), session()
+	changed, edited := make(chan error, 1), make(chan error, 1)
+
+	go func() {
+		_, err := changer.ExecContext(context.Background(), "ALTER TABLE held_child MODIFY total DECIMAL(12,3) NOT NULL")
+		changed <- err
+	}()
+
+	time.Sleep(700 * time.Millisecond)
+
+	go func() {
+		_, err := writer.ExecContext(context.Background(), "UPDATE held_parent SET name = 'y' WHERE id = 1")
+		edited <- err
+	}()
+
+	time.Sleep(400 * time.Millisecond)
+
+	var stood time.Duration
+
+	for done := false; !done; {
+		from := time.Now()
+		check(t, once(reader, "SELECT * FROM held_child LIMIT 1"))
+
+		stood = max(stood, time.Since(from))
+
+		select {
+		case err := <-changed:
+			check(t, err)
+
+			done = true
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	failed := <-edited
+
+	check(t, changer.Close())
+	check(t, writer.Close())
+	check(t, reader.Close())
+	p.do(t, "DROP TABLE held_child", "DROP TABLE held_parent")
+
+	if failed == nil || !strings.Contains(failed.Error(), "Error 1205") || stood < 30*time.Second {
+		t.Errorf("no lockup: reads stood %v, the edit said %v", stood, failed)
+
+		return false
+	}
+
+	t.Logf("a copy and an edit of its parent held each other up: reads stood %v, the edit failed", stood.Round(time.Second))
+
+	return true
 }

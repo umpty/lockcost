@@ -57,7 +57,7 @@ One command installs and updates it, with the umpty installer or Homebrew. Nothi
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, `lockcost --version` | under 50 ms | 200 runs: median 15 ms, on a Mac with a load of 55 |
-| One statement on a table of any size, after the server started | under 30 s | 3 to 10 s for a new column, an index and a copy of a table with 84 million rows in production, on the same Mac. The server starts in 8 s |
+| One statement on a table of any size, after the server started | under 30 s, and about 50 s more once where MySQL 9 locks up with the edits of a parent | 3 to 10 s for a new column, an index and a copy of a table with 84 million rows in production, on the same Mac. The server starts in 8 s |
 | The scratch server | at most 2 processors and 1 GB of memory | the limits that Docker gets |
 
 ## Entry points
