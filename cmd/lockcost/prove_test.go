@@ -34,6 +34,8 @@ type proof struct {
 	// open says that the honest answer is that it is not judged, and unsized that no time can be given.
 	open    bool
 	unsized bool
+	// nine says that the case is for MySQL 9 and later only.
+	nine bool
 	// there are the tables that production had before the migration. Whatever ties them to others, they are watched.
 	there []string
 }
@@ -42,7 +44,7 @@ type proof struct {
 func proofs() []proof {
 	const child = "ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)"
 
-	return append(chains(), []proof{
+	return append(append(chains(), indexes()...), []proof{
 		{statement: "ALTER TABLE t ADD COLUMN extra INT"},
 		{statement: "ALTER TABLE t ADD COLUMN extra INT NOT NULL DEFAULT 7 AFTER id"},
 		{statement: "ALTER TABLE t DROP COLUMN note"},
@@ -117,6 +119,25 @@ func proofs() []proof {
 		{statement: "UPDATE t SET total = total + 1"},
 		{statement: "DELETE FROM t WHERE note = 'nothing'"},
 	}...)
+}
+
+// indexes are new indexes on tables that a key ties to another. The tables have a million rows, so that it takes a while.
+func indexes() []proof {
+	const (
+		double  = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'a'), note, created_at FROM t"
+		again   = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'b'), note, created_at FROM t"
+		child   = double + "; " + again + "; ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)"
+		parent  = double + "; " + again + "; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))"
+		plain   = "ALTER TABLE t ADD INDEX by_total (total)"
+		virtual = "ALTER TABLE t ADD COLUMN twice DECIMAL(12,2) AS (total * 2) VIRTUAL, ADD INDEX by_total_twice (twice)"
+	)
+
+	return []proof{
+		{setup: child, statement: plain, also: []string{"p"}, nine: true},
+		{setup: child, statement: virtual, also: []string{"p"}, nine: true},
+		{setup: parent, statement: plain, also: []string{"k"}, nine: true},
+		{setup: parent, statement: virtual, also: []string{"k"}, nine: true},
+	}
 }
 
 // chains are statements whose answer depends on more than the table they name.
@@ -222,6 +243,10 @@ func TestProveAnswers(t *testing.T) {
 		WHERE n < %d ORDER BY n`, proofParent, proofRows))
 
 	cases := proofs()
+	if !strings.Contains(image, "mysql:9.") && !strings.Contains(image, "mysql:26.") {
+		cases = slices.DeleteFunc(cases, func(p proof) bool { return p.nine })
+	}
+
 	if only := os.Getenv("LOCKCOST_CASE"); only != "" {
 		cases = slices.DeleteFunc(cases, func(p proof) bool { return !strings.Contains(p.statement, only) })
 	}
