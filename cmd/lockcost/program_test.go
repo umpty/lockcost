@@ -11,10 +11,19 @@ import (
 	"testing"
 )
 
-// As many copies of the program run at once as there is room for databases. Each writes its coverage to files of its own.
+// As many copies of the program run at once as there is room for databases. On Windows only one does: each copy renames
+// a file of the coverage into place, which fails there when another does the same.
 //
 //nolint:gochecknoglobals // all tests share the machine
-var turn = &turns{slots: make(chan struct{}, servers())}
+var turn = &turns{slots: make(chan struct{}, copies())}
+
+func copies() int {
+	if runtime.GOOS == windows {
+		return 1
+	}
+
+	return servers()
+}
 
 type turns struct {
 	// gate keeps two who want all places from each taking a part of them.
