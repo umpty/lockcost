@@ -405,7 +405,7 @@ func TestEditsARowThatOthersReferTo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := "UPDATE `lockcost_scratch`.`p` SET `id` = `id`, `name` = `name` WHERE `id` = ?"
+	want := "UPDATE `lockcost_scratch`.`p` SET `name` = `name` WHERE `id` = ?"
 	if len(act.edits) != 1 || act.edits[0].query != want {
 		t.Errorf("edits %+v", act.edits)
 	}

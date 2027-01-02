@@ -148,6 +148,8 @@ func (j *Judge) weigh(ctx context.Context, answer *Answer, about *subject) error
 		return err
 	}
 
+	about.copied = said.clauses.Algorithm == byCopy
+
 	seen, err := j.measure(ctx, about, &said)
 	if errors.Is(err, errDeadlock) {
 		j.deadlocked(answer, about)

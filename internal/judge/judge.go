@@ -233,6 +233,8 @@ type subject struct {
 	targets []sqltext.Name
 	// around are the tables that foreign keys tie to the targets before or after the change.
 	around []sqltext.Name
+	// copied says that the server carries the change out by copying the table.
+	copied bool
 	// added are the tables that the statement ties to its targets, which were not tied before.
 	added []sqltext.Name
 	// far are those of them that only a trigger or a cascade leads from. They need no more than a few rows.

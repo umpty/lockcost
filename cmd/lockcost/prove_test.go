@@ -192,7 +192,8 @@ func chains() []proof {
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL", also: []string{"n"},
 		},
 		{
-			// The column that nothing uses makes the copy long enough to tell who waits for it.
+			// The column that nothing uses makes this copy longer, so that the waits on the child are well above half a second. The
+			// parent does not wait on MySQL 8, also not with the longer copy, and lockcost has twice named it there all the same.
 			earlier:   "CREATE TABLE n (id INT PRIMARY KEY, total DECIMAL(10,2) NOT NULL, pad CHAR(250) NOT NULL DEFAULT 'x', FOREIGN KEY (id) REFERENCES t (id)); INSERT INTO n (id, total) SELECT id, total FROM t",
 			statement: "ALTER TABLE n MODIFY total DECIMAL(12,3) NOT NULL",
 		},
@@ -229,7 +230,7 @@ func rename(statement string, number int) string {
 }
 
 // timed and missed count the times that were given and that were wrong.
-var timed, missed int
+var timed, missed, untimed int
 
 func TestProveAnswers(t *testing.T) {
 	image := os.Getenv("LOCKCOST_PROVE")
@@ -317,7 +318,7 @@ func TestProveAnswers(t *testing.T) {
 		made.compare(t, i, rename(one.statement, i), one, answers[at[i]])
 	}
 
-	t.Logf("%d of %d times were within the range", timed-missed, timed)
+	t.Logf("%d of %d times were within the range, %d not held against it because the change failed", timed-missed, timed, untimed)
 
 	if missed*20 > timed {
 		t.Errorf("more than one time in twenty was outside of the range")
@@ -392,8 +393,17 @@ func (p *production) editing(t *testing.T, table string) string {
 	}
 
 	_, row, _ := strings.Cut(gone, " WHERE ")
+	key, _, _ := strings.Cut(row, " = ")
 
-	return strings.Replace(p.every(t, table)[1], " WHERE 1 = 0", " WHERE "+row, 1)
+	// A program that edits a row leaves its key alone, and the server locks less for that.
+	_, sets, _ := strings.Cut(strings.TrimSuffix(p.every(t, table)[1], " WHERE 1 = 0"), " SET ")
+	others := slices.DeleteFunc(strings.Split(sets, ", "), func(set string) bool { return strings.HasPrefix(set, key+" = ") })
+
+	if len(others) == 0 {
+		return ""
+	}
+
+	return "UPDATE " + table + " SET " + strings.Join(others, ", ") + " WHERE " + row
 }
 
 // parent returns the deletion of a row that a row of another table refers to, or nothing.
@@ -704,8 +714,12 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 			t.Errorf("DIFFERS: %s", report)
 		}
 	case "reads and writes wait":
-		// An answer that says that reads may wait and that this was not seen agrees with whatever they did.
-		said := slices.ContainsFunc(answer.Notes, func(n noted) bool { return strings.HasPrefix(n.Text, "reads may wait too") })
+		// A server that cannot say how it changes a table, and was too quick to be watched, agrees with whatever reads did:
+		// that is MySQL 5.7, and a statement that is over at once in production too.
+		blind := strings.Contains(os.Getenv("LOCKCOST_PROVE"), "mysql:5.7") && !strings.Contains(statement, "EXCHANGE") || truth.took < 100*time.Millisecond
+		said := blind && slices.ContainsFunc(answer.Notes, func(n noted) bool {
+			return strings.HasPrefix(n.Text, "reads may wait too: this server cannot say how it does it")
+		})
 		if len(reads) == 0 && !said {
 			t.Errorf("DIFFERS: %s", report)
 		}
@@ -717,11 +731,29 @@ func (p *production) compare(t *testing.T, number int, statement string, one pro
 		t.Errorf("WRONG, it knows a time that nobody can know: %s", report)
 	}
 
-	if answer.Seconds == nil || truth.failed != nil {
+	if answer.Seconds == nil {
+		return
+	}
+
+	// The time of a change that failed says nothing. How often that happens is told.
+	if truth.failed != nil {
+		untimed++
+
 		return
 	}
 
 	timed++
+
+	// A range that is very wide is never missed, so its upper end is held against the time too. The wait for a lockup is
+	// part of it and did not have to happen.
+	high := answer.Seconds.High
+	if slices.ContainsFunc(answer.Notes, func(n noted) bool { return strings.Contains(n.Text, "can hold each other up") }) {
+		high -= 50
+	}
+
+	if high > 30 && high > 15*truth.took.Seconds() {
+		t.Errorf("TIME, far too long: %s", report)
+	}
 
 	if truth.took.Seconds() >= answer.Seconds.Low && (truth.took-truth.slow).Seconds() <= answer.Seconds.High+slack {
 		return

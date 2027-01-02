@@ -63,9 +63,13 @@ func (l *Lab) writer(ctx context.Context, session *sql.Conn, table sqltext.Name,
 		return nil, err
 	}
 
-	if at := slices.IndexFunc(changes, func(change string) bool { return strings.HasPrefix(change, "UPDATE ") }); at >= 0 {
-		for _, row := range made.removes {
-			query := strings.Replace(changes[at], " WHERE 1 = 0", " WHERE "+row.column+" = ?", 1)
+	for _, row := range made.removes {
+		query, err := l.edit(ctx, table, row.column)
+		if err != nil {
+			return nil, err
+		}
+
+		if query != "" {
 			made.edits = append(made.edits, removal{query: query, value: row.value})
 		}
 	}
@@ -73,17 +77,50 @@ func (l *Lab) writer(ctx context.Context, session *sql.Conn, table sqltext.Name,
 	return made, nil
 }
 
-// changes are writes of all kinds that find no row. The server locks every table that they could reach anyway.
-func (l *Lab) changes(ctx context.Context, table sqltext.Name) ([]string, error) {
+// writable lists the columns that a statement can give a value, quoted.
+func (l *Lab) writable(ctx context.Context, table sqltext.Name) ([]string, error) {
 	names, err := l.strings(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?
 		AND (extra NOT LIKE '%GENERATED%' OR extra LIKE '%DEFAULT_GENERATED%') ORDER BY ordinal_position`, table.Schema, table.Table)
-	if err != nil || len(names) == 0 {
+	for i, name := range names {
+		names[i] = sqltext.Quote(name)
+	}
+
+	return names, err
+}
+
+// edit changes a row as a program does: it leaves the column that others refer to alone, which the server locks less for.
+// It is empty when there is no other column.
+func (l *Lab) edit(ctx context.Context, table sqltext.Name, refers string) (string, error) {
+	columns, err := l.writable(ctx, table)
+	if err != nil {
+		return "", err
+	}
+
+	var sets []string
+
+	for _, column := range columns {
+		if column != refers {
+			sets = append(sets, column+" = "+column)
+		}
+	}
+
+	if len(sets) == 0 {
+		return "", nil
+	}
+
+	return "UPDATE " + table.String() + " SET " + strings.Join(sets, ", ") + " WHERE " + refers + " = ?", nil
+}
+
+// changes are writes of all kinds that find no row. The server locks every table that they could reach anyway.
+func (l *Lab) changes(ctx context.Context, table sqltext.Name) ([]string, error) {
+	columns, err := l.writable(ctx, table)
+	if err != nil || len(columns) == 0 {
 		return nil, err
 	}
 
-	columns, sets := make([]string, 0, len(names)), make([]string, 0, len(names))
-	for _, name := range names {
-		columns, sets = append(columns, sqltext.Quote(name)), append(sets, sqltext.Quote(name)+" = "+sqltext.Quote(name))
+	sets := make([]string, 0, len(columns))
+	for _, column := range columns {
+		sets = append(sets, column+" = "+column)
 	}
 
 	listed := strings.Join(columns, ", ")

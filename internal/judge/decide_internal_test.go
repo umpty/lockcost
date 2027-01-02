@@ -368,3 +368,49 @@ func TestSaysThatANewKeyCanFailBeforeMySQL8(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepsTheTwoSizesOfACopyApart(t *testing.T) {
+	t.Parallel()
+
+	nine := judging(nil)
+	nine.lab.Dialect = sqltext.Dialect{Version: 90704}
+
+	for _, rows := range [][]int64{{419430, 1677721}, {25000, 100000}, {100000, 200000}, {1, 4}, {12000, 48000}, {104857, 419430}} {
+		for _, copied := range []bool{true, false} {
+			chosen := &sizing{rows: slices.Clone(rows)}
+			nine.keyed(&subject{copied: copied, around: []sqltext.Name{{Table: relative}}}, chosen)
+
+			if !copied && !slices.Equal(chosen.rows, rows) {
+				t.Errorf("%v without a copy became %v", rows, chosen.rows)
+			}
+
+			if chosen.rows[1] <= chosen.rows[0] || copied && chosen.rows[1] > keyedRows {
+				t.Errorf("%v, copied %t, became %v", rows, copied, chosen.rows)
+			}
+		}
+	}
+}
+
+func TestTakesNoTimeFromWhatHeldTheChangeUp(t *testing.T) {
+	t.Parallel()
+
+	const ms = time.Millisecond
+
+	size := &sizing{}
+	size.real.Rows = 4000
+
+	seen := took(2000*ms, 40000*ms, 0, 0)
+	seen.quiet = &trial{run: lab.Run{Took: 900 * ms}, rows: 4000, bytes: 4 << 20}
+
+	if own, _, _ := seen.own(); own != 900*ms {
+		t.Errorf("the change itself takes %v", own)
+	}
+
+	// The run that gave up on an edit has almost nothing left after the wait was taken off.
+	seen = took(5*ms, 8000*ms, 0, 0)
+	seen.runs[0].Lockup = 50 * time.Second
+
+	if low := seen.fastest(size); low < 7.9 {
+		t.Errorf("the lowest time is %v s", low)
+	}
+}

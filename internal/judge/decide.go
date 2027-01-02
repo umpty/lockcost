@@ -23,6 +23,7 @@ const (
 const (
 	firstNine = 90000
 	keyedRows = 100000
+	quarter   = 4
 )
 
 type sizing struct {
@@ -100,14 +101,14 @@ func (j *Judge) size(about *subject) *sizing {
 
 // keyed gives the scratch server fewer rows for a copy of a table with a key on MySQL 9. That takes memory for every row
 // (about 2 KB, measured on 9.7.4 and 26.10.0), and the server has 1 GB. The numbers are carried over to the size of production.
+// The two sizes stay a factor of four apart, because only the difference between them shows that a change grows with rows.
 func (j *Judge) keyed(about *subject, chosen *sizing) {
-	if j.lab.Dialect.MariaDB || j.lab.Dialect.Version < firstNine || len(about.around) == 0 {
+	if !about.copied || j.lab.Dialect.MariaDB || j.lab.Dialect.Version < firstNine || len(about.around) == 0 || len(chosen.rows) != 2 {
 		return
 	}
 
-	for i := range chosen.rows {
-		chosen.rows[i] = max(1, min(chosen.rows[i], keyedRows))
-	}
+	large := min(chosen.rows[1], keyedRows)
+	chosen.rows = []int64{max(1, min(chosen.rows[0], large/quarter)), large}
 }
 
 func (j *Judge) buffer() int64 {
@@ -332,8 +333,9 @@ func (j *Judge) estimate(answer *Answer, about *subject, seen *sight) {
 	last := len(seen.runs) - 1
 	_, large := size.scale(seen.rows[last], seen.bytes[last])
 
-	busy := seen.last().Took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
-	disk := max(float64(seen.operations)*large/DiskOperations, float64(seen.moved)*large/DiskBytes)
+	took, operations, moved := seen.own()
+	busy := took.Seconds() * highEnd * large * math.Pow(large, growth(seen))
+	disk := max(float64(operations)*large/DiskOperations, float64(moved)*large/DiskBytes)
 
 	if answer.Algorithm == "" && !answer.Rewrites {
 		if seen.last().Took < tellable && span(busy+disk) < time.Second {
@@ -372,18 +374,40 @@ func (j *Judge) whole(answer *Answer, table *facts.Table) float64 {
 	return read + float64(min(table.Bytes(), max(j.buffer(), leastBuffer)))/DiskBytes
 }
 
-// fastest carries the faster run over. Another program on this machine only makes a run slower.
+// own is what the change itself takes at the size of the last run: what that run took and did on the disk, or less where
+// the run with nobody next to it shows that the sessions of lockcost held it up.
+func (s *sight) own() (took time.Duration, operations, moved int64) {
+	took, operations, moved = s.last().Took, s.operations, s.moved
+	if s.quiet == nil || s.quiet.rows <= 0 {
+		return took, operations, moved
+	}
+
+	share := float64(s.rows[len(s.rows)-1]) / float64(s.quiet.rows)
+
+	return min(took, time.Duration(float64(s.quiet.run.Took)*share)), min(operations, int64(float64(s.quiet.run.Operations)*share)),
+		min(moved, int64(float64(s.quiet.run.Bytes)*share))
+}
+
+// fastest carries the faster run over. Another program on this machine only makes a run slower. A run that waited until the
+// server gave up on an edit does not tell how long the change works: the wait it was taken out of ran next to the work.
 func (s *sight) fastest(size *sizing) float64 {
 	low := math.Inf(1)
 
 	for i := range s.runs {
-		scale, _ := size.scale(s.rows[i], s.bytes[i])
-		low = min(low, s.runs[i].Took.Seconds()*scale)
+		if s.runs[i].Lockup == 0 {
+			scale, _ := size.scale(s.rows[i], s.bytes[i])
+			low = min(low, s.runs[i].Took.Seconds()*scale)
+		}
 	}
 
 	if s.quiet != nil {
 		scale, _ := size.scale(s.quiet.rows, s.quiet.bytes)
 		low = min(low, s.quiet.run.Took.Seconds()*scale)
+	}
+
+	if math.IsInf(low, 1) {
+		scale, _ := size.scale(s.rows[len(s.rows)-1], s.bytes[len(s.bytes)-1])
+		low = s.last().Took.Seconds() * scale
 	}
 
 	return low
