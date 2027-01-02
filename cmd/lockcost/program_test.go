@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 // As many copies of the program run at once as there is room for databases. On Windows only one does: each copy renames
@@ -98,7 +99,9 @@ func program(t *testing.T, environment []string, arguments ...string) (out, prob
 
 	command.Stdout, command.Stderr = &stdout, &stderr
 
+	ran := time.Now()
 	err = command.Run()
+	t.Logf("TOOK program %.0f s %v", time.Since(ran).Seconds(), arguments)
 	if exit := new(exec.ExitError); err != nil && !errors.As(err, &exit) {
 		t.Fatal(err)
 	}

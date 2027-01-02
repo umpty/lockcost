@@ -423,7 +423,8 @@ func produce(t *testing.T, image string, flags ...string) *production {
 	// Next to the scratch server of the program there is only one more at a time, however many tests wait.
 	stage <- struct{}{}
 
-	t.Cleanup(func() { <-stage })
+	held := time.Now()
+	t.Cleanup(func() { t.Logf("TOOK server %s %.0f s, from %s to %s", image, time.Since(held).Seconds(), held.Format(time.TimeOnly), time.Now().Format(time.TimeOnly)); <-stage })
 
 	processors := "1"
 	if os.Getenv("CI") != "" {
