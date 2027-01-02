@@ -343,3 +343,46 @@ func TestLeavesNoLockUpNextToTheDeleteOfAParent(t *testing.T) {
 		t.Errorf("%+v", document.Statements)
 	}
 }
+
+// The deletes that lockcost makes in a parent go down the whole chain of cascades, and a drop that meets them waits for
+// them. In production the drop is done at once, whatever the size of the table.
+func TestDropsATableAtTheEndOfAChainInAMoment(t *testing.T) {
+	t.Parallel()
+	needsDocker(t)
+
+	stage <- struct{}{}
+
+	t.Cleanup(func() { <-stage })
+
+	const key = " INT NOT NULL, FOREIGN KEY (up) REFERENCES "
+
+	directory := t.TempDir()
+	schema := save(t, directory, "schema.sql", "CREATE TABLE countries (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20));\n"+
+		"CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, up"+key+"countries (id));\n"+
+		"CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, up"+key+"users (id) ON DELETE CASCADE);\n"+
+		"CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, up"+key+"orders (id) ON DELETE CASCADE);\n"+
+		"CREATE TABLE returns (id INT AUTO_INCREMENT PRIMARY KEY, up INT, note VARCHAR(40), FOREIGN KEY (up) REFERENCES items (id) ON DELETE SET NULL);\n")
+	migration := save(t, directory, "migration.sql", "DROP TABLE returns;\n")
+
+	// Production says how large the tables are, which keeps the made-up ones small.
+	var said strings.Builder
+
+	said.WriteString(`{"lockcost": 1, "version": "8.4.13", "build": "MySQL Community Server - GPL", "schema": "shop"}` + "\n")
+
+	for _, table := range []string{"countries", "users", "orders", "items", "returns"} {
+		said.WriteString(`{"table": "` + table + `", "type": "BASE TABLE", "engine": "InnoDB", "format": "Dynamic", "rows": 60000, "data": 6291456, "indexes": 2097152}` + "\n")
+	}
+
+	said.WriteString(`{"end": 1}` + "\n")
+
+	facts := save(t, directory, "facts.json", said.String())
+
+	out, problems, code := program(t, nil, checks, "--json", serverOption, mysqlImage, factsOption, facts, schemaOption, schema, migration)
+
+	var document answers
+	check(t, json.Unmarshal([]byte(out), &document))
+
+	if code != 0 || len(document.Statements) != 1 || document.Statements[0].Verdict != moment {
+		t.Errorf("exit %d: %s\n%+v", code, problems, document.Statements)
+	}
+}

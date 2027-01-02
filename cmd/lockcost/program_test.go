@@ -11,10 +11,43 @@ import (
 	"testing"
 )
 
-// One at a time: every copy of the program writes its coverage to the same directory.
+// As many copies of the program run at once as there is room for databases. Each writes its coverage to files of its own.
 //
-//nolint:gochecknoglobals // it guards a directory that all tests share
-var turn sync.Mutex
+//nolint:gochecknoglobals // all tests share the machine
+var turn = &turns{slots: make(chan struct{}, servers())}
+
+type turns struct {
+	// gate keeps two who want all places from each taking a part of them.
+	gate  sync.Mutex
+	slots chan struct{}
+}
+
+func (s *turns) Lock() {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+
+	s.slots <- struct{}{}
+}
+
+func (s *turns) Unlock() { <-s.slots }
+
+// alone waits until no copy of the program runs and keeps it so, for a look at what is left on the machine. What it
+// returns ends that.
+func (s *turns) alone() func() {
+	s.gate.Lock()
+
+	for range cap(s.slots) {
+		s.slots <- struct{}{}
+	}
+
+	return func() {
+		for range cap(s.slots) {
+			<-s.slots
+		}
+
+		s.gate.Unlock()
+	}
+}
 
 //nolint:gochecknoglobals // building takes long, and every test uses the same program
 var build = sync.OnceValues(func() (string, error) {
