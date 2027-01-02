@@ -1029,7 +1029,9 @@ func (p *production) watch(t *testing.T, statement string, tables, free []string
 			var more []string
 
 			if writes {
-				query, into = "SELECT * FROM "+table+" LIMIT 1 FOR UPDATE", truth.writes
+				// Through the primary key. MySQL 5.7 locks the index entry of a child twice when its parent is deleted, shared and
+				// then exclusive, and a session that queues for that entry in between is ended as one side of a deadlock.
+				query, into = "SELECT * FROM "+table+" FORCE INDEX (PRIMARY) LIMIT 1 FOR UPDATE", truth.writes
 
 				// What a trigger or a key leads to only shows next to a change of the definition. A change of rows locks rows.
 				if !changesRows(statement) {

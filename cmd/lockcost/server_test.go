@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -385,6 +386,10 @@ var stage = make(chan struct{}, servers())
 // room for two databases altogether, a worker of GitHub for four.
 func servers() int {
 	if os.Getenv("CI") != "" {
+		if n, err := strconv.Atoi(os.Getenv("HUNT_SLOTS")); err == nil {
+			return n
+		}
+
 		return 2
 	}
 

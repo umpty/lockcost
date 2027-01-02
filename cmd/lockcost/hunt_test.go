@@ -23,7 +23,7 @@ func TestHunt(t *testing.T) {
 	made.build(t, 0, cases[at], true)
 	made.do(t, "SET GLOBAL innodb_print_all_deadlocks = 1")
 
-	for _, query := range []string{"EXPLAIN SELECT * FROM k0 LIMIT 1 FOR UPDATE", "EXPLAIN DELETE FROM t0 WHERE id = 1"} {
+	for _, query := range []string{"EXPLAIN SELECT * FROM k0 LIMIT 1 FOR UPDATE", "EXPLAIN SELECT * FROM k0 FORCE INDEX (PRIMARY) LIMIT 1 FOR UPDATE", "EXPLAIN DELETE FROM t0 WHERE id = 1"} {
 		rows, err := made.db.Query(strings.Replace(query, "FROM ", "FROM shop.", 1))
 		check(t, err)
 		columns, _ := rows.Columns()
@@ -42,10 +42,44 @@ func TestHunt(t *testing.T) {
 		rows.Close()
 	}
 
+	for _, query := range []string{"SELECT * FROM k0 LIMIT 1 FOR UPDATE", "SELECT * FROM k0 FORCE INDEX (PRIMARY) LIMIT 1 FOR UPDATE"} {
+		locker, err := made.db.Conn(t.Context())
+		check(t, err)
+		deleter, err := made.db.Conn(t.Context())
+		check(t, err)
+		_, err = locker.ExecContext(t.Context(), "USE shop")
+		check(t, err)
+		_, err = deleter.ExecContext(t.Context(), "USE shop")
+		check(t, err)
+		done, stopped := make(chan struct{}), make(chan int)
+		go func() {
+			count := 0
+			for {
+				check(t, undone(deleter, "DELETE FROM t0 WHERE id = 1"))
+				count++
+				select {
+				case <-done:
+					stopped <- count
+					return
+				default:
+				}
+			}
+		}()
+		var failed error
+		reads := 0
+		for started := time.Now(); time.Since(started) < time.Minute && failed == nil; reads++ {
+			failed = once(locker, query)
+		}
+		close(done)
+		t.Logf("without any change: %s: %d locks, %d deletes, %v", query, reads, <-stopped, failed)
+		check(t, locker.Close())
+		check(t, deleter.Close())
+	}
+
 	tables := made.tables(t, 0)
 	rounds := 0
 
-	for started := time.Now(); time.Since(started) < 12*time.Minute && !t.Failed(); rounds++ {
+	for started := time.Now(); time.Since(started) < 10*time.Minute && !t.Failed(); rounds++ {
 		made.watch(t, "ALTER TABLE k0 ADD COLUMN extra INT", tables, nil)
 
 		if !t.Failed() {

@@ -44,6 +44,10 @@ jobs:
   times:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        slots: [3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +58,22 @@ jobs:
           cache: false
       - run: |
           start=$(date +%s)
-          go test -race -shuffle=on -covermode=atomic -coverpkg=./... -coverprofile=coverage.txt -timeout=25m -v ./... > out.txt 2>&1 || true
-          echo "total $(($(date +%s) - start)) s"; nproc; free -g
-          grep -E "TOOK|^ok|^FAIL|--- (PASS|FAIL)|^=== " out.txt | grep -vE "^=== " 
+          HUNT_SLOTS=${{ matrix.slots }} go test -race -shuffle=on -covermode=atomic -coverpkg=./... -coverprofile=coverage.txt -timeout=25m -parallel 16 -v ./... > out.txt 2>&1 || true
+          echo "total $(($(date +%s) - start)) s"
+          grep -E "TOOK|^ok|^FAIL|--- (PASS|FAIL)|_test.go:[0-9]+:|coverage:" out.txt | grep -v "TOOK program 0 s" | cut -c1-260
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - run: |
+          (while sleep 15; do for c in $(docker ps -q --filter label=org.umpty.lockcost); do date +%T; docker exec $c sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT id, time, state, LEFT(info, 150) FROM information_schema.processlist WHERE command <> \"Sleep\"" 2>/dev/null'; docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' $c; done; done) &
+          watcher=$!
+          go test -v -count 1 -run 'TestFollowsTheSettingsOfProduction$' ./cmd/lockcost
+          kill $watcher
