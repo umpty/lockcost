@@ -124,9 +124,10 @@ func proofs() []proof {
 // indexes are new indexes on tables that a key ties to another. The tables have a million rows, so that it takes a while.
 func indexes() []proof {
 	const (
-		double  = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'a'), note, created_at FROM t"
-		again   = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'b'), note, created_at FROM t"
-		child   = double + "; " + again + "; ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id)"
+		double = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'a'), note, created_at FROM t"
+		again  = "INSERT INTO t (user_id, total, state, code, note, created_at) SELECT user_id, total, state, CONCAT(code, 'b'), note, created_at FROM t"
+		// The key comes before the rows: copying a million rows of a table with a key takes more memory than the server has.
+		child   = "ALTER TABLE t ADD CONSTRAINT ft FOREIGN KEY (user_id) REFERENCES p (id); " + double + "; " + again
 		parent  = double + "; " + again + "; CREATE TABLE k (id INT PRIMARY KEY, t_id INT NOT NULL, FOREIGN KEY (t_id) REFERENCES t (id))"
 		plain   = "ALTER TABLE t ADD INDEX by_total (total)"
 		virtual = "ALTER TABLE t ADD COLUMN twice DECIMAL(12,2) AS (total * 2) VIRTUAL, ADD INDEX by_total_twice (twice)"
