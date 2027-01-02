@@ -174,8 +174,8 @@ func largeCopy(t *testing.T, answer *answered) {
 func nothingLeft(t *testing.T) {
 	t.Helper()
 
-	turn.Lock()
-	defer turn.Unlock()
+	done := turn.alone()
+	defer done()
 
 	left := ""
 

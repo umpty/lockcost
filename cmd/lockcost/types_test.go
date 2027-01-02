@@ -134,8 +134,8 @@ func TestRemovesItsServerWhenItIsStopped(t *testing.T) {
 	migration := save(t, t.TempDir(), "migration.sql", "DROP TABLE t;\n")
 
 	func() {
-		turn.Lock()
-		defer turn.Unlock()
+		done := turn.alone()
+		defer done()
 
 		var stderr strings.Builder
 
